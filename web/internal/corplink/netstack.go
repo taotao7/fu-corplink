@@ -137,6 +137,24 @@ func (n *NetstackDevice) Retire() {
 	n.SetReconnectAllowed(false)
 }
 
+// TransportDead reports whether a retired TCP transport has dropped its last
+// connection and can no longer carry traffic.
+func (n *NetstackDevice) TransportDead() bool {
+	if n == nil || n.tcpBind == nil {
+		return false
+	}
+	return n.tcpBind.TransportDead()
+}
+
+// TransportDeadCh returns a channel closed as soon as a retired TCP transport
+// drops its last connection (nil for UDP tunnels).
+func (n *NetstackDevice) TransportDeadCh() <-chan struct{} {
+	if n == nil || n.tcpBind == nil {
+		return nil
+	}
+	return n.tcpBind.TransportDeadCh()
+}
+
 // AddAllowedIPs appends additional CIDR routes onto the live peer's AllowedIPs
 // (used after in-tunnel DNS resolves private vpn_additional_domains).
 func (n *NetstackDevice) AddAllowedIPs(cidrs []string) error {

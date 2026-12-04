@@ -235,3 +235,82 @@ func TestTcpBindCloseThenOpenAllowsSend(t *testing.T) {
 		t.Fatalf("timed out waiting for TCP accept after Close->Open")
 	}
 }
+
+func TestTcpBindTransportDeadOnRetiredEOF(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer ln.Close()
+
+	accepted := make(chan net.Conn, 2)
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			accepted <- c
+		}
+	}()
+
+	bind := NewTCPBind().(*TcpBind)
+	if _, _, err := bind.Open(0); err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer bind.Close()
+
+	ep, err := bind.ParseEndpoint(ln.Addr().String())
+	if err != nil {
+		t.Fatalf("ParseEndpoint: %v", err)
+	}
+	if err := bind.Send([][]byte{[]byte("pkt")}, ep); err != nil {
+		t.Fatalf("Send: %v", err)
+	}
+	var srvConn net.Conn
+	select {
+	case srvConn = <-accepted:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for accept")
+	}
+
+	// Retiring while the TCP socket is still live does NOT mark transport dead yet.
+	bind.SetReconnectAllowed(false)
+	if bind.TransportDead() {
+		t.Fatalf("TransportDead should be false while TCP socket is still live")
+	}
+	deadCh := bind.TransportDeadCh()
+
+	// Gateway sends EOF on the retired socket -> TransportDeadCh must close immediately.
+	_ = srvConn.Close()
+	select {
+	case <-deadCh:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("TransportDeadCh did not close after retired socket EOF")
+	}
+	if !bind.TransportDead() {
+		t.Fatalf("TransportDead should be true after retired socket EOF")
+	}
+
+	// Restoring reconnect (if replacement build failed) clears dead state.
+	bind.SetReconnectAllowed(true)
+	if bind.TransportDead() {
+		t.Fatalf("TransportDead should reset to false when reconnect is re-enabled")
+	}
+	select {
+	case <-bind.TransportDeadCh():
+		t.Fatalf("fresh TransportDeadCh should be open after re-enabling reconnect")
+	default:
+	}
+
+	// Disabling reconnect when no live socket exists marks transport dead immediately.
+	bind.SetReconnectAllowed(false)
+	if !bind.TransportDead() {
+		t.Fatalf("TransportDead should be true immediately when retiring with no live socket")
+	}
+	select {
+	case <-bind.TransportDeadCh():
+	default:
+		t.Fatalf("TransportDeadCh should be closed immediately when retiring with no live socket")
+	}
+}

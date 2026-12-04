@@ -152,3 +152,70 @@ func TestReconnectReason(t *testing.T) {
 		})
 	}
 }
+
+func TestShouldDeferProactiveRefresh(t *testing.T) {
+	now := time.Date(2026, 12, 4, 15, 30, 0, 0, time.UTC)
+	cases := []struct {
+		name        string
+		activeConns int64
+		age         time.Duration
+		rxAgo       time.Duration // < 0 means zero appRxAt
+		want        bool
+	}{
+		{
+			name:        "active download at 38s defers",
+			activeConns: 1,
+			age:         38 * time.Second,
+			rxAgo:       500 * time.Millisecond,
+			want:        true,
+		},
+		{
+			name:        "active download at 48s right at 2s rx boundary defers",
+			activeConns: 2,
+			age:         48 * time.Second,
+			rxAgo:       2 * time.Second,
+			want:        true,
+		},
+		{
+			name:        "active download at 50s max age must rotate",
+			activeConns: 1,
+			age:         50 * time.Second,
+			rxAgo:       100 * time.Millisecond,
+			want:        false,
+		},
+		{
+			name:        "open idle connection with stale rx rotates immediately",
+			activeConns: 1,
+			age:         38 * time.Second,
+			rxAgo:       3 * time.Second,
+			want:        false,
+		},
+		{
+			name:        "no active connections rotates immediately",
+			activeConns: 0,
+			age:         38 * time.Second,
+			rxAgo:       200 * time.Millisecond,
+			want:        false,
+		},
+		{
+			name:        "never received app bytes rotates immediately",
+			activeConns: 1,
+			age:         38 * time.Second,
+			rxAgo:       -1,
+			want:        false,
+		},
+	}
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			tunnelSince := now.Add(-c.age)
+			var appRxAt time.Time
+			if c.rxAgo >= 0 {
+				appRxAt = now.Add(-c.rxAgo)
+			}
+			if got := shouldDeferProactiveRefresh(c.activeConns, tunnelSince, appRxAt, now); got != c.want {
+				t.Fatalf("shouldDeferProactiveRefresh = %v, want %v", got, c.want)
+			}
+		})
+	}
+}

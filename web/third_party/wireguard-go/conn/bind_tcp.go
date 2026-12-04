@@ -38,7 +38,8 @@ type syscallConn interface {
 
 func NewTCPBind() Bind {
 	return &TcpBind{
-		dial: directTCPDial,
+		dial:   directTCPDial,
+		deadCh: make(chan struct{}),
 		dataPool: sync.Pool{
 			New: func() any {
 				data := &recvData{
@@ -64,13 +65,16 @@ type TcpBind struct {
 	// When nil, connections are dialed directly via net.DialTCP.
 	dial tcpDialer
 
-	dataPool     sync.Pool
-	closeMu      sync.Mutex
-	recvChan     chan *recvData
-	closeChan    chan struct{}
-	closed       bool
-	closedAtomic atomic.Bool
-	noReconnect  atomic.Bool
+	dataPool      sync.Pool
+	closeMu       sync.Mutex
+	recvChan      chan *recvData
+	closeChan     chan struct{}
+	closed        bool
+	closedAtomic  atomic.Bool
+	noReconnect   atomic.Bool
+	deadMu        sync.Mutex
+	deadCh        chan struct{}
+	transportDead atomic.Bool
 }
 
 type tcpConnState struct {
@@ -145,6 +149,9 @@ func (t *TcpBind) handleConn(state *tcpConnState, endpoint Endpoint) {
 		defer func() {
 			t.deleteConn(endpoint, state)
 			_ = conn.Close()
+			if t.noReconnect.Load() && !t.hasLiveConn() {
+				t.markTransportDead()
+			}
 			// Don't log on an orderly shutdown of the whole bind; only surface
 			// mid-life drops of the peer connection, which are the interesting
 			// events when debugging a tunnel going dark.
@@ -261,8 +268,45 @@ func (t *TcpBind) Open(port uint16) (fns []ReceiveFunc, actualPort uint16, err e
 	t.closedAtomic.Store(false)
 	t.closeMu.Unlock()
 
+	t.deadMu.Lock()
+	t.deadCh = make(chan struct{})
+	t.transportDead.Store(false)
+	t.deadMu.Unlock()
+
 	fn := t.makeReceive()
 	return []ReceiveFunc{fn}, port, nil
+}
+
+func (t *TcpBind) hasLiveConn() bool {
+	has := false
+	t.tcpConnMap.Range(func(_ string, _ *tcpConnState) bool {
+		has = true
+		return false
+	})
+	return has
+}
+
+func (t *TcpBind) markTransportDead() {
+	t.deadMu.Lock()
+	if !t.transportDead.Swap(true) && t.deadCh != nil {
+		close(t.deadCh)
+	}
+	t.deadMu.Unlock()
+}
+
+// TransportDead reports whether this retired TcpBind has lost its last TCP
+// transport connection (or been closed) and can no longer pass traffic.
+func (t *TcpBind) TransportDead() bool {
+	return t.transportDead.Load()
+}
+
+// TransportDeadCh returns a channel closed as soon as the retired TcpBind
+// loses its last TCP transport connection (or Close is called).
+func (t *TcpBind) TransportDeadCh() <-chan struct{} {
+	t.deadMu.Lock()
+	ch := t.deadCh
+	t.deadMu.Unlock()
+	return ch
 }
 
 // SetReconnectAllowed controls whether getConn may dial a new TCP transport
@@ -270,14 +314,27 @@ func (t *TcpBind) Open(port uint16) (fns []ReceiveFunc, actualPort uint16, err e
 // reconnect on a retiring tunnel prevents it from auto-redialing on peer EOF
 // and kicking off a replacement tunnel on the same WireGuard gateway during
 // make-before-break rotation. Existing open connections continue serving until
-// closed.
+// closed; once the last connection drops while reconnect is disabled,
+// TransportDeadCh is closed immediately so draining exits cleanly.
 func (t *TcpBind) SetReconnectAllowed(allowed bool) {
-	t.noReconnect.Store(!allowed)
+	if allowed {
+		t.noReconnect.Store(false)
+		t.deadMu.Lock()
+		if t.transportDead.Swap(false) {
+			t.deadCh = make(chan struct{})
+		}
+		t.deadMu.Unlock()
+		return
+	}
+	t.noReconnect.Store(true)
+	if !t.hasLiveConn() {
+		t.markTransportDead()
+	}
 }
 
 // StopReconnect permanently disables TCP auto-redialing for this bind.
 func (t *TcpBind) StopReconnect() {
-	t.noReconnect.Store(true)
+	t.SetReconnectAllowed(false)
 }
 
 func (t *TcpBind) Close() error {
@@ -296,6 +353,7 @@ func (t *TcpBind) Close() error {
 		t.closed = true
 	}
 	t.closeMu.Unlock()
+	t.markTransportDead()
 	return err
 }
 
@@ -377,6 +435,9 @@ func (t *TcpBind) Send(bufs [][]byte, endpoint Endpoint) error {
 	if err != nil {
 		t.deleteConn(endpoint, state)
 		_ = state.conn.Close()
+		if t.noReconnect.Load() && !t.hasLiveConn() {
+			t.markTransportDead()
+		}
 		return err
 	}
 	return nil

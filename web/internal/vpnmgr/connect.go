@@ -678,15 +678,51 @@ func (m *Manager) runReporter(ctx context.Context) {
 // before the old one is due to die, so proxied connections never see the gap.
 // Kept safely under the observed ~60s cutoff while avoiding excessive rotation
 // churn so HTTPS SPA bundles finish inside one session.
-const tunnelRefreshAfter = 38 * time.Second
+const (
+	tunnelRefreshAfter     = 38 * time.Second
+	tunnelRefreshMaxAge    = 50 * time.Second
+	tunnelRefreshDeferStep = 2 * time.Second
+	activeDownloadRxWindow = 2 * time.Second
+)
+
+// shouldDeferProactiveRefresh reports whether a periodic proactive rotation
+// should be deferred by tunnelRefreshDeferStep because an active download is
+// mid-stream (open proxied connections with inbound app bytes advancing within
+// activeDownloadRxWindow) and the tunnel is still below tunnelRefreshMaxAge
+// (safely ahead of the ~60s gateway cutoff).
+func shouldDeferProactiveRefresh(activeConns int64, tunnelSince, appRxAt, now time.Time) bool {
+	if activeConns <= 0 {
+		return false
+	}
+	if tunnelSince.IsZero() || now.Sub(tunnelSince) >= tunnelRefreshMaxAge {
+		return false
+	}
+	if appRxAt.IsZero() || now.Sub(appRxAt) > activeDownloadRxWindow {
+		return false
+	}
+	return true
+}
+
+func (m *Manager) shouldDeferPeriodicRefresh(now time.Time) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.state != StateConnected || m.device == nil {
+		return false
+	}
+	appRxAt := m.appRxAt
+	if rx, _ := m.device.Transfer(); rx > m.lastRx {
+		appRxAt = now
+	}
+	return shouldDeferProactiveRefresh(m.device.ActiveConns(), m.tunnelSince, appRxAt, now)
+}
 
 // runRefresher proactively rotates the tunnel before the gateway's integrity
 // cutoff. It builds a new tunnel out-of-band, atomically swaps the live proxy
 // onto it, then retires the old device after a short drain so in-flight
-// connections on it can finish. Besides the periodic timer it also reacts to
-// kicks from the proxy: a stalled/timed-out request is live proof the current
-// tunnel is dead, and rotating immediately shaves the remaining timer wait off
-// that request's tail latency.
+// connections on it can finish. When an active download is mid-stream at 38s,
+// periodic rotation defers in 2s steps up to 50s max age so bursts started near
+// t=36s finish cleanly. Besides the periodic timer it also reacts immediately
+// to kicks from the proxy (never deferred).
 func (m *Manager) runRefresher(ctx context.Context) {
 	m.mu.Lock()
 	proxy := m.proxy
@@ -710,11 +746,16 @@ func (m *Manager) runRefresher(ctx context.Context) {
 				ticker.Reset(tunnelRefreshAfter)
 			}
 		case <-ticker.C:
+			if m.shouldDeferPeriodicRefresh(time.Now()) {
+				ticker.Reset(tunnelRefreshDeferStep)
+				continue
+			}
 			if err := m.refreshTunnel(ctx); err != nil {
 				// Non-fatal: the handshake watchdog remains the backstop if a
 				// refresh fails and the current tunnel later dies.
 				log.Printf("tunnel refresh failed: %v", err)
 			}
+			ticker.Reset(tunnelRefreshAfter)
 		}
 	}
 }
@@ -845,6 +886,15 @@ const tunnelDrainMax = 600 * time.Second
 // connCounter is the slice of NetstackDevice the drain logic needs.
 type connCounter interface{ ActiveConns() int64 }
 
+// transportDeadWatcher is optionally implemented by devices backed by a TCP
+// WireGuard transport: when a retired transport drops its last TCP socket with
+// EOF, draining exits immediately instead of waiting out tunnelDrainAfter /
+// tunnelDrainMax on a dead gateway session.
+type transportDeadWatcher interface {
+	TransportDead() bool
+	TransportDeadCh() <-chan struct{}
+}
+
 // waitDrained blocks for at least min, then keeps waiting (polling every step)
 // while dev still has open proxied connections, up to max total.
 func waitDrained(dev connCounter, min, max, step time.Duration) {
@@ -852,11 +902,21 @@ func waitDrained(dev connCounter, min, max, step time.Duration) {
 }
 
 func waitDrainedCtx(ctx context.Context, dev connCounter, min, max, step time.Duration) {
+	var deadCh <-chan struct{}
+	if w, ok := dev.(transportDeadWatcher); ok {
+		if w.TransportDead() {
+			return
+		}
+		deadCh = w.TransportDeadCh()
+	}
+
 	deadline := time.Now().Add(max)
 	minTimer := time.NewTimer(min)
 	defer minTimer.Stop()
 	select {
 	case <-ctx.Done():
+		return
+	case <-deadCh:
 		return
 	case <-minTimer.C:
 	}
@@ -868,6 +928,8 @@ func waitDrainedCtx(ctx context.Context, dev connCounter, min, max, step time.Du
 	for dev.ActiveConns() > 0 && time.Now().Before(deadline) {
 		select {
 		case <-ctx.Done():
+			return
+		case <-deadCh:
 			return
 		case <-ticker.C:
 		}

@@ -1,6 +1,7 @@
 package vpnmgr
 
 import (
+	"context"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -56,4 +57,48 @@ func TestWaitDrainedMaxCap(t *testing.T) {
 	if elapsed < 200*time.Millisecond || elapsed > 2*time.Second {
 		t.Fatalf("expected release at max cap, took %s", elapsed)
 	}
+}
+
+type fakeDeadWatcherDev struct {
+	fakeConnCounter
+	dead   atomic.Bool
+	deadCh chan struct{}
+}
+
+func (f *fakeDeadWatcherDev) TransportDead() bool             { return f.dead.Load() }
+func (f *fakeDeadWatcherDev) TransportDeadCh() <-chan struct{} { return f.deadCh }
+
+// When a retired TCP transport drops with EOF, waitDrainedCtx must exit
+// immediately (even during min drain or with ActiveConns > 0) so oldDevice is
+// closed right away without handshake retry log spam.
+func TestWaitDrainedExitsImmediatelyOnRetiredTransportDead(t *testing.T) {
+	t.Run("already dead before drain starts", func(t *testing.T) {
+		f := &fakeDeadWatcherDev{deadCh: make(chan struct{})}
+		f.n.Store(2)
+		f.dead.Store(true)
+		close(f.deadCh)
+
+		start := time.Now()
+		waitDrainedCtx(context.Background(), f, 5*time.Second, 10*time.Second, 50*time.Millisecond)
+		if elapsed := time.Since(start); elapsed > 200*time.Millisecond {
+			t.Fatalf("expected immediate exit when already dead, took %s", elapsed)
+		}
+	})
+
+	t.Run("dies mid-drain while ActiveConns > 0", func(t *testing.T) {
+		f := &fakeDeadWatcherDev{deadCh: make(chan struct{})}
+		f.n.Store(1)
+
+		go func() {
+			time.Sleep(40 * time.Millisecond)
+			f.dead.Store(true)
+			close(f.deadCh)
+		}()
+
+		start := time.Now()
+		waitDrainedCtx(context.Background(), f, 5*time.Second, 10*time.Second, 50*time.Millisecond)
+		if elapsed := time.Since(start); elapsed < 35*time.Millisecond || elapsed > 500*time.Millisecond {
+			t.Fatalf("expected exit right after transport death (~40ms), took %s", elapsed)
+		}
+	})
 }
