@@ -20,10 +20,14 @@ var ErrNeedOTP = errors.New("otp required")
 // non-empty, supplies a 2FA code; if a code is required and none is available,
 // ErrNeedOTP is returned so the caller can prompt for one.
 func (m *Manager) Connect(ctx context.Context, serverID int, otp string) error {
+	if m.isShuttingDown() {
+		return errors.New("corplink shutting down")
+	}
 	m.mu.Lock()
-	if m.state == StateConnected || m.state == StateConnecting {
+	if m.state == StateConnected || m.state == StateConnecting || m.state == StateDisconnecting {
+		st := m.state
 		m.mu.Unlock()
-		return fmt.Errorf("already %s", m.state)
+		return fmt.Errorf("already %s", st)
 	}
 	m.state = StateConnecting
 	m.lastErr = ""
@@ -66,7 +70,17 @@ func (m *Manager) StartProxy() error {
 	return err
 }
 
+func (m *Manager) isShuttingDown() bool {
+	m.bgMu.Lock()
+	stopped := m.bgStopped
+	m.bgMu.Unlock()
+	return stopped || (m.bgCtx != nil && m.bgCtx.Err() != nil)
+}
+
 func (m *Manager) ensureProxy() (*corplink.MixedProxy, error) {
+	if m.isShuttingDown() {
+		return nil, errors.New("corplink shutting down")
+	}
 	snap := m.conf.Snapshot()
 	listenAddr := strings.TrimSpace(snap.SocksListen)
 	if listenAddr == "" {
@@ -91,6 +105,11 @@ func (m *Manager) ensureProxy() (*corplink.MixedProxy, error) {
 
 	var oldProxy *corplink.MixedProxy
 	m.mu.Lock()
+	if m.isShuttingDown() {
+		m.mu.Unlock()
+		proxy.Close()
+		return nil, errors.New("corplink shutting down")
+	}
 	if m.proxy != nil && m.proxyListenAddr == listenAddr {
 		// Another caller beat us to binding the exact same address.
 		existing := m.proxy
@@ -131,6 +150,10 @@ func (m *Manager) connectReal(ctx context.Context, otp string) error {
 	if err != nil {
 		return err
 	}
+	if m.isShuttingDown() {
+		device.Close()
+		return errors.New("corplink shutting down")
+	}
 	// Validate the data path before committing, but only when no OTP handoff is
 	// in play (buildLiveTunnel always uses an empty OTP on retry). For the very
 	// first connect we keep the caller-supplied otp path via buildTunnel above and
@@ -142,13 +165,17 @@ func (m *Manager) connectReal(ctx context.Context, otp string) error {
 	}
 	pcancel()
 
+	if m.isShuttingDown() {
+		device.Close()
+		return errors.New("corplink shutting down")
+	}
+
 	snap := m.conf.Snapshot()
 	proxy, err := m.ensureProxy()
 	if err != nil {
 		device.Close()
 		return err
 	}
-	proxy.SetTunnel(device, device)
 
 	// report the connection to the node (best-effort)
 	mode := routeModeReport(snap.RouteModeOrDefault())
@@ -158,6 +185,11 @@ func (m *Manager) connectReal(ctx context.Context, otp string) error {
 	}
 
 	m.mu.Lock()
+	if m.isShuttingDown() || m.state != StateConnecting {
+		m.mu.Unlock()
+		device.Close()
+		return errors.New("corplink connection aborted")
+	}
 	m.device = device
 	m.connGen++
 	m.since = time.Now()
@@ -170,6 +202,8 @@ func (m *Manager) connectReal(ctx context.Context, otp string) error {
 	loopCtx, cancel := context.WithCancel(context.Background())
 	m.cancelLoops = cancel
 	m.mu.Unlock()
+
+	proxy.SetTunnel(device, device)
 
 	// If an idle secondary tunnel for the same node existed in the pool, retire it.
 	m.evictIdleSecondary(node.ID)
@@ -232,13 +266,20 @@ func (m *Manager) buildTunnelForNode(ctx context.Context, nodeID int, otp string
 	} else {
 		target, ferr := m.findVPNNode(ctx, nodeID)
 		if ferr != nil {
-			return nil, nil, nil, m.classifyHandshakeErr(ferr, otp)
+			return nil, nil, nil, ferr
 		}
 		m.handshakeMu.Lock()
 		info, perr := m.client.FetchPeerInfoForNode(ctx, target, otp)
 		m.handshakeMu.Unlock()
 		if perr != nil {
-			return nil, nil, nil, m.classifyHandshakeErr(perr, otp)
+			// Never downgrade global session state or wipe serverCache on a
+			// secondary node error: client.requestWithBase maps any HTTP >= 400
+			// to errLoggedOut, so a single offline/5xx/403 secondary gateway
+			// must not break the healthy primary tunnel or empty /api/sub.
+			if otp == "" && !m.client.HasOTPSecret() && looksLikeOTPError(perr) {
+				return nil, nil, nil, ErrNeedOTP
+			}
+			return nil, nil, nil, perr
 		}
 		node = &target
 		wgConf, err = m.client.BuildWgConfContext(ctx, *node, info)

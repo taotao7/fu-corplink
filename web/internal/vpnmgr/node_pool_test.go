@@ -495,3 +495,120 @@ func TestAlwaysOnProxyAndSerializedAutoConnect(t *testing.T) {
 		t.Fatalf("expected proxy listener to be closed after Shutdown")
 	}
 }
+
+// Regression test for Phase A finding #1: a single failing/5xx/403 secondary
+// node during Bowel probes must NOT transition global Manager state to
+// StateLoggedOut, wipe serverCache, or disrupt the healthy primary tunnel.
+func TestSecondaryNodeHTTPErrorPreservesPrimaryStateAndCache(t *testing.T) {
+	for _, statusCode := range []int{http.StatusForbidden, http.StatusInternalServerError} {
+		t.Run(fmt.Sprintf("HTTP_%d", statusCode), func(t *testing.T) {
+			var srvHost string
+			var srvPort uint16
+			srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/api/vpn/list":
+					w.Header().Set("Content-Type", "application/json")
+					nodes := []map[string]any{
+						{"id": 10, "ip": srvHost, "api_port": srvPort, "vpn_port": 10010, "protocol_mode": 1, "name": "Primary"},
+						{"id": 20, "ip": srvHost, "api_port": srvPort, "vpn_port": 10020, "protocol_mode": 1, "name": "BrokenSecondary"},
+					}
+					_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": nodes})
+				case "/vpn/ping":
+					http.SetCookie(w, &http.Cookie{Name: "vpn-token", Value: "tok-sec", Path: "/"})
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = w.Write([]byte(`{"code":0,"message":"ok"}`))
+				case "/vpn/conn":
+					http.Error(w, "gateway failure", statusCode)
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer srv.Close()
+			u, _ := url.Parse(srv.URL)
+			srvHost = u.Hostname()
+			p, _ := strconv.Atoi(u.Port())
+			srvPort = uint16(p)
+
+			m := newTestManager(t, srv.URL)
+			servers, err := m.Servers(context.Background(), false)
+			if err != nil || len(servers) != 2 {
+				t.Fatalf("Servers: err=%v len=%d", err, len(servers))
+			}
+
+			primary := &fakeNodeDev{name: "primary"}
+			m.mu.Lock()
+			m.state = StateConnected
+			m.curID = 10
+			m.primaryOverride = primary
+			m.mu.Unlock()
+
+			// Secondary node handshake returns HTTP 403/500 (which client wraps as errLoggedOut).
+			if _, _, _, err := m.buildTunnelForNode(context.Background(), 20, ""); err == nil {
+				t.Fatalf("expected error from broken secondary node")
+			}
+
+			if got := m.Status().State; got != StateConnected {
+				t.Fatalf("secondary HTTP %d flipped global state to %s, want %s", statusCode, got, StateConnected)
+			}
+			if cached := m.CachedServers(); len(cached) != 2 {
+				t.Fatalf("secondary HTTP %d wiped serverCache (len=%d, want 2)", statusCode, len(cached))
+			}
+			c, err := m.DialForNode(context.Background(), 0, "tcp", "10.0.0.1:80")
+			if err != nil {
+				t.Fatalf("primary dial broken after secondary HTTP %d: %v", statusCode, err)
+			}
+			c.Close()
+		})
+	}
+}
+
+// Regression test for Phase A finding #2: Shutdown must cancel and wait for an
+// in-flight on-demand auto-connect goroutine and prevent proxy rebinding once
+// shutdown has begun.
+func TestShutdownWaitsForInFlightAutoConnectAndPreventsProxyRebind(t *testing.T) {
+	m := newTestManager(t, "https://ctrl.example.invalid")
+	started := make(chan struct{})
+	var autoFinished atomic.Bool
+	var startProxyErr error
+
+	m.autoConnectFn = func(ctx context.Context) error {
+		close(started)
+		<-ctx.Done()
+		time.Sleep(25 * time.Millisecond)
+		// Attempting to bind proxy after Shutdown starts must be rejected.
+		startProxyErr = m.StartProxy()
+		autoFinished.Store(true)
+		return ctx.Err()
+	}
+
+	dialDone := make(chan error, 1)
+	go func() {
+		_, err := m.DialForNode(context.Background(), 0, "tcp", "10.0.0.1:80")
+		dialDone <- err
+	}()
+
+	<-started
+	if err := m.Shutdown(context.Background()); err != nil {
+		t.Fatalf("Shutdown: %v", err)
+	}
+	if !autoFinished.Load() {
+		t.Fatalf("Shutdown returned before tracked in-flight auto-connect finished")
+	}
+	if startProxyErr == nil {
+		t.Fatalf("StartProxy succeeded after Shutdown began; expected error")
+	}
+	m.mu.Lock()
+	leakedProxy := m.proxy
+	m.mu.Unlock()
+	if leakedProxy != nil {
+		t.Fatalf("proxy listener leaked after Shutdown")
+	}
+	select {
+	case err := <-dialDone:
+		if err == nil {
+			t.Fatalf("expected DialForNode to fail on Shutdown")
+		}
+	case <-time.After(time.Second):
+		t.Fatalf("DialForNode did not return after Shutdown")
+	}
+}

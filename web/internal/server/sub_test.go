@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"unicode/utf8"
 
 	"corplink-web/internal/corplink"
 	"corplink-web/internal/vpnmgr"
@@ -377,5 +378,46 @@ func TestSubEndpointCacheFallbackAndExportFile(t *testing.T) {
 	srv.Handler().ServeHTTP(rec3, httptest.NewRequest(http.MethodGet, "/api/sub", nil))
 	if p3 := parseMihomoProxiesYAML(t, rec3.Body.String()); len(p3) != 1 {
 		t.Fatalf("after logout expected only 1 auto entry, got %d", len(p3))
+	}
+}
+
+// Regression test for Phase A finding #3: Unicode characters whose strings.ToLower
+// byte length differs from the original (e.g. 'Ⱥ' 2->3 bytes, 'İ' 2->3 bytes)
+// preceding ASCII exclude keywords must not panic or corrupt UTF-8.
+func TestRenderMihomoYAMLUnicodeCaseLengthChangeDoesNotPanic(t *testing.T) {
+	servers := []vpnmgr.Server{
+		{ID: 1, Name: "Ⱥtraffic:10GB"},
+		{ID: 2, Name: "ȺȺTRAFFIC:99"},
+		{ID: 3, Name: "İEXPIRE:2026"},
+		{ID: 4, Name: "ȺRemaining:5GB"},
+	}
+	raw := string(vpnmgr.RenderMihomoYAML(servers, vpnmgr.SubRenderOptions{
+		Host: "127.0.0.1",
+		Port: 8989,
+	}))
+	proxies := parseMihomoProxiesYAML(t, raw)
+	if len(proxies) != 5 {
+		t.Fatalf("expected 5 entries, got %d:\n%s", len(proxies), raw)
+	}
+	bowelExclude := regexp.MustCompile(`(?i)剩余流量|已用流量|套餐到期|官网|最新网址|备用网址|发布页|traffic:|expire:|remaining:`)
+	for _, p := range proxies {
+		if !utf8.ValidString(p.Name) {
+			t.Fatalf("corrupted UTF-8 in name %q", p.Name)
+		}
+		if bowelExclude.MatchString(p.Name) {
+			t.Fatalf("name %q still matches Bowel exclude-filter", p.Name)
+		}
+	}
+	if proxies[1].Name != "飞连 · Ⱥtraffic-10GB" {
+		t.Fatalf("node 1 = %q, want %q", proxies[1].Name, "飞连 · Ⱥtraffic-10GB")
+	}
+	if proxies[2].Name != "飞连 · ȺȺtraffic-99" {
+		t.Fatalf("node 2 = %q, want %q", proxies[2].Name, "飞连 · ȺȺtraffic-99")
+	}
+	if proxies[3].Name != "飞连 · İexpire-2026" {
+		t.Fatalf("node 3 = %q, want %q", proxies[3].Name, "飞连 · İexpire-2026")
+	}
+	if proxies[4].Name != "飞连 · Ⱥremaining-5GB" {
+		t.Fatalf("node 4 = %q, want %q", proxies[4].Name, "飞连 · Ⱥremaining-5GB")
 	}
 }

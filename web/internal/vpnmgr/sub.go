@@ -253,8 +253,21 @@ func sanitizeSubNodeName(raw string) string {
 	return s
 }
 
+// replaceFoldASCII replaces all ASCII case-insensitive occurrences of lowercase
+// ASCII needle in s with repl. Lowercasing only ASCII 'A'..'Z' guarantees a 1:1
+// byte-index correspondence with s so multi-byte Unicode runes whose Unicode
+// lowercase changes byte length (e.g. 'Ⱥ' -> 'ⱥ', 'İ' -> "i\u0307") can never
+// corrupt UTF-8 or panic with out-of-range slice bounds.
 func replaceFoldASCII(s, needle, repl string) string {
-	lower := strings.ToLower(s)
+	lowerBytes := make([]byte, len(s))
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		lowerBytes[i] = c
+	}
+	lower := string(lowerBytes)
 	nlen := len(needle)
 	var out strings.Builder
 	i := 0

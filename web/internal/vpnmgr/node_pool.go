@@ -214,7 +214,7 @@ func (m *Manager) ensurePrimaryTunnel(ctx context.Context) (nodeTunnelDev, error
 	if flight == nil {
 		flight = &autoConnectFlight{done: make(chan struct{})}
 		m.autoConnFlight = flight
-		go func(f *autoConnectFlight) {
+		if !m.spawnBG(func() {
 			bctx, cancel := context.WithTimeout(m.bgCtx, secondaryBuildTimeout)
 			defer cancel()
 			var err error
@@ -223,14 +223,18 @@ func (m *Manager) ensurePrimaryTunnel(ctx context.Context) (nodeTunnelDev, error
 			} else {
 				err = m.Connect(bctx, 0, "")
 			}
-			f.err = err
+			flight.err = err
 			m.autoConnMu.Lock()
-			if m.autoConnFlight == f {
+			if m.autoConnFlight == flight {
 				m.autoConnFlight = nil
 			}
-			close(f.done)
+			close(flight.done)
 			m.autoConnMu.Unlock()
-		}(flight)
+		}) {
+			m.autoConnFlight = nil
+			flight.err = errors.New("corplink shutting down")
+			close(flight.done)
+		}
 	}
 	m.autoConnMu.Unlock()
 
@@ -449,8 +453,8 @@ func (m *Manager) evictIdleSecondary(nodeID int) {
 	m.nodePoolMu.Unlock()
 	if evicted != nil {
 		mode := routeModeReport(m.conf.RouteModeOrDefault())
-		if evicted.address != "" {
-			rctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		if evicted.address != "" && m.bgCtx.Err() == nil {
+			rctx, cancel := context.WithTimeout(m.bgCtx, 2*time.Second)
 			_ = m.reportSecondary(rctx, evicted.node, evicted.address, mode, true)
 			cancel()
 		}
@@ -507,8 +511,8 @@ func (m *Manager) sweepNodePool(ctx context.Context) {
 	mode := routeModeReport(m.conf.RouteModeOrDefault())
 	for _, e := range toEvict {
 		log.Printf("expiring idle secondary tunnel for node %d", e.nodeID)
-		if e.address != "" {
-			rctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		if e.address != "" && ctx.Err() == nil {
+			rctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 			_ = m.reportSecondary(rctx, e.node, e.address, mode, true)
 			cancel()
 		}
