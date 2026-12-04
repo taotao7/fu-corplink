@@ -1,10 +1,16 @@
 {
   "company_name": "your-company-code",
   "username": "your-username",
+  "account_type": "userid",
+  "poll_tps_auth": false,
   "socks_listen": "0.0.0.0:8989",
   "vpn_server_id": 0,
+  "vpn_server_name": "",
   "vpn_select_strategy": "default",
   "route_mode": "full",
+  "vpn_additional_domains": [],
+  "vpn_additional_routes": [],
+  "vpn_disallowed_routes": [],
 
   "_comment": "首次启动留空运行即可，进程会自动生成 device_id 与 WireGuard keypair。下面是可选的鉴权/代理字段：",
   "admin_auth_enabled": false,

@@ -27,10 +27,12 @@ func (m *Manager) Connect(ctx context.Context, serverID int, otp string) error {
 	}
 	m.state = StateConnecting
 	m.lastErr = ""
-	if serverID != 0 {
-		m.conf.VPNServerID = serverID
-	}
 	m.mu.Unlock()
+	if serverID != 0 {
+		m.conf.Mutate(func(cfg *corplink.Config) {
+			cfg.VPNServerID = serverID
+		})
+	}
 	_ = m.conf.Save()
 
 	if err := m.connectReal(ctx, otp); err != nil {
@@ -57,18 +59,19 @@ func (m *Manager) connectReal(ctx context.Context, otp string) error {
 	}
 	pcancel()
 
+	snap := m.conf.Snapshot()
 	var auth *corplink.ProxyAuth
-	if m.conf.ProxyAuthEnabled && m.conf.ProxyUsername != "" {
-		auth = &corplink.ProxyAuth{Username: m.conf.ProxyUsername, Password: m.conf.ProxyPassword}
+	if snap.ProxyAuthEnabled && snap.ProxyUsername != "" {
+		auth = &corplink.ProxyAuth{Username: snap.ProxyUsername, Password: snap.ProxyPassword}
 	}
 	proxy := corplink.NewMixedProxy(device, auth)
-	if err := proxy.ListenAndServe(m.conf.SocksListen); err != nil {
+	if err := proxy.ListenAndServe(snap.SocksListen); err != nil {
 		device.Close()
 		return err
 	}
 
 	// report the connection to the node (best-effort)
-	mode := routeModeReport(m.conf.RouteModeOrDefault())
+	mode := routeModeReport(snap.RouteModeOrDefault())
 	if err := m.client.ReportDevice(ctx, wgConf.Address, mode, false); err != nil {
 		// non-fatal: the tunnel is up regardless
 		_ = err
@@ -128,10 +131,31 @@ func (m *Manager) buildTunnel(ctx context.Context, otp string) (*corplink.Netsta
 		return nil, nil, nil, err
 	}
 
-	wgConf, err := m.client.BuildWgConf(*node, info)
+	wgConf, err := m.client.BuildWgConfContext(ctx, *node, info)
 	if err != nil {
 		return nil, nil, nil, err
 	}
+
+	device, err := corplink.StartNetstackWithProxy(wgConf, m.client.UpstreamProxy())
+	if err != nil {
+		return nil, nil, nil, err
+	}
+
+	// Phase 2 domain route injection: private intranet hostnames in
+	// vpn_additional_domains cannot be resolved by host OS DNS before tunnel
+	// startup, so resolve them now through in-tunnel VPNDNS and append their
+	// host CIDRs to WireGuard AllowedIPs before probing the tunnel.
+	if len(wgConf.UnresolvedDomains) > 0 {
+		extra := resolveDomainsInTunnel(ctx, device, m.conf.Snapshot(), wgConf)
+		if len(extra) > 0 {
+			if aerr := device.AddAllowedIPs(extra); aerr != nil {
+				log.Printf("append in-tunnel domain routes failed: %v", aerr)
+			} else {
+				wgConf.AllowedIPs = append(wgConf.AllowedIPs, extra...)
+			}
+		}
+	}
+
 	log.Printf(
 		"wireguard config: protocol=%d endpoint=%s address=%s ipv6=%t allowed_ips=%d dns=%q",
 		wgConf.Protocol,
@@ -141,12 +165,38 @@ func (m *Manager) buildTunnel(ctx context.Context, otp string) (*corplink.Netsta
 		len(wgConf.AllowedIPs),
 		wgConf.DNS,
 	)
-
-	device, err := corplink.StartNetstackWithProxy(wgConf, m.client.UpstreamProxy())
-	if err != nil {
-		return nil, nil, nil, err
-	}
 	return device, wgConf, node, nil
+}
+
+func resolveDomainsInTunnel(
+	ctx context.Context,
+	device *corplink.NetstackDevice,
+	snap corplink.ConfigSnapshot,
+	wgConf *corplink.WgConf,
+) []string {
+	type res struct {
+		ips []string
+	}
+	ch := make(chan res, len(wgConf.UnresolvedDomains))
+	for _, d := range wgConf.UnresolvedDomains {
+		go func(domain string) {
+			dctx, cancel := context.WithTimeout(ctx, 4*time.Second)
+			defer cancel()
+			ips, err := device.LookupHost(dctx, domain)
+			if err != nil {
+				log.Printf("in-tunnel lookup for vpn_additional_domains %q failed: %v", domain, err)
+				ch <- res{}
+				return
+			}
+			ch <- res{ips: ips}
+		}(d)
+	}
+	var allIPs []string
+	for range wgConf.UnresolvedDomains {
+		r := <-ch
+		allIPs = append(allIPs, r.ips...)
+	}
+	return corplink.FilterDynamicDomainIPs(snap, allIPs, wgConf.Address6 != "", wgConf.PeerIPs)
 }
 
 // buildLiveTunnel builds a tunnel and verifies its data path works before
@@ -255,6 +305,14 @@ func (m *Manager) Disconnect(ctx context.Context) error {
 	m.teardown()
 	m.setState(StateLoggedIn, "")
 	return nil
+}
+
+// Shutdown disconnects any active tunnel and performs graceful terminal logout
+// when required by the login platform (feilian_v1).
+func (m *Manager) Shutdown(ctx context.Context) error {
+	err := m.Disconnect(ctx)
+	m.client.LogoutGraceful(ctx)
+	return err
 }
 
 // teardown stops loops, the proxy and the device.

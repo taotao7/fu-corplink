@@ -210,7 +210,7 @@ func (device *Device) IpcSetOperation(r io.Reader) (err error) {
 
 	defer func() {
 		if err != nil {
-			device.log.Errorf("%v", err)
+			device.log.Errorf("UAPI set operation failed")
 		}
 	}()
 

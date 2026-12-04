@@ -5,6 +5,8 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"sort"
+	"strings"
 	"sync"
 	"time"
 )
@@ -18,9 +20,15 @@ type storedCookie struct {
 	Expires time.Time `json:"expires,omitempty"`
 }
 
-// persistentJar is an http.CookieJar that persists to a JSON file and supports
-// copying a host's cookies to another host (used to carry the authenticated
-// session to a VPN node's IP when probing/connecting).
+func (c storedCookie) expiredAt(now time.Time) bool {
+	return !c.Expires.IsZero() && !c.Expires.After(now)
+}
+
+// persistentJar persists cookies to a JSON file, supports copying unexpired
+// cookies across hosts (to carry the authenticated session to a VPN node), and
+// renders deterministic raw Cookie header bytes without net/http's ASCII
+// sanitization so non-ASCII cookies (e.g. UTF-8 device_name) match request
+// signing byte-for-byte.
 type persistentJar struct {
 	mu   sync.Mutex
 	path string
@@ -45,23 +53,48 @@ func (j *persistentJar) load() {
 	if err := json.Unmarshal(data, &flat); err != nil {
 		return
 	}
+	now := time.Now()
 	for _, c := range flat {
-		j.setLocked(c)
+		if !c.expiredAt(now) {
+			j.setLocked(c)
+		}
 	}
 }
 
 func (j *persistentJar) persistLocked() {
-	var flat []storedCookie
-	for _, byName := range j.store {
-		for _, c := range byName {
-			flat = append(flat, c)
+	if j.path == "" {
+		return
+	}
+	now := time.Now()
+	flat := make([]storedCookie, 0)
+	hosts := make([]string, 0, len(j.store))
+	for h := range j.store {
+		hosts = append(hosts, h)
+	}
+	sort.Strings(hosts)
+	for _, h := range hosts {
+		byName := j.store[h]
+		names := make([]string, 0, len(byName))
+		for n := range byName {
+			names = append(names, n)
+		}
+		sort.Strings(names)
+		for _, n := range names {
+			c := byName[n]
+			if !c.expiredAt(now) {
+				flat = append(flat, c)
+			}
 		}
 	}
 	data, err := json.MarshalIndent(flat, "", "  ")
 	if err != nil {
 		return
 	}
-	_ = os.WriteFile(j.path, data, 0o600)
+	tmp := j.path + ".tmp"
+	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+		return
+	}
+	_ = os.Rename(tmp, j.path)
 }
 
 func (j *persistentJar) setLocked(c storedCookie) {
@@ -74,41 +107,107 @@ func (j *persistentJar) setLocked(c storedCookie) {
 	j.store[c.Host][c.Name] = c
 }
 
-// SetCookies implements http.CookieJar.
+func (j *persistentJar) deleteLocked(host, name string) {
+	if byName, ok := j.store[host]; ok {
+		delete(byName, name)
+		if len(byName) == 0 {
+			delete(j.store, host)
+		}
+	}
+}
+
+// SetCookies implements http.CookieJar, honoring RFC 6265 Max-Age deletion and
+// expiry semantics.
 func (j *persistentJar) SetCookies(u *url.URL, cookies []*http.Cookie) {
 	if len(cookies) == 0 {
 		return
 	}
+	host := u.Hostname()
+	now := time.Now()
+
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	for _, c := range cookies {
-		j.setLocked(storedCookie{
+		if c.Name == "" {
+			continue
+		}
+		if c.MaxAge < 0 {
+			j.deleteLocked(host, c.Name)
+			continue
+		}
+		expires := c.Expires
+		if c.MaxAge > 0 {
+			expires = now.Add(time.Duration(c.MaxAge) * time.Second)
+		}
+		sc := storedCookie{
 			Name:    c.Name,
 			Value:   c.Value,
-			Host:    u.Hostname(),
+			Host:    host,
 			Path:    c.Path,
-			Expires: c.Expires,
-		})
+			Expires: expires,
+		}
+		if sc.expiredAt(now) {
+			j.deleteLocked(host, c.Name)
+			continue
+		}
+		j.setLocked(sc)
 	}
 	j.persistLocked()
 }
 
-// Cookies implements http.CookieJar.
+// Cookies implements http.CookieJar in deterministic name order.
 func (j *persistentJar) Cookies(u *url.URL) []*http.Cookie {
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	now := time.Now()
-	var out []*http.Cookie
-	for _, c := range j.store[u.Hostname()] {
-		if !c.Expires.IsZero() && c.Expires.Before(now) {
-			continue
+	byName := j.store[u.Hostname()]
+	if len(byName) == 0 {
+		return nil
+	}
+	names := make([]string, 0, len(byName))
+	for name, c := range byName {
+		if !c.expiredAt(now) {
+			names = append(names, name)
 		}
+	}
+	sort.Strings(names)
+	out := make([]*http.Cookie, 0, len(names))
+	for _, name := range names {
+		c := byName[name]
 		out = append(out, &http.Cookie{Name: c.Name, Value: c.Value, Path: c.Path})
 	}
 	return out
 }
 
-// set inserts or replaces a single cookie for a host.
+// cookieHeader renders the raw "Cookie" request header value for host in
+// deterministic name order, preserving UTF-8 bytes verbatim.
+func (j *persistentJar) cookieHeader(host string) string {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	now := time.Now()
+	byName := j.store[host]
+	if len(byName) == 0 {
+		return ""
+	}
+	names := make([]string, 0, len(byName))
+	for name, c := range byName {
+		if !c.expiredAt(now) {
+			names = append(names, name)
+		}
+	}
+	if len(names) == 0 {
+		return ""
+	}
+	sort.Strings(names)
+	parts := make([]string, 0, len(names))
+	for _, name := range names {
+		c := byName[name]
+		parts = append(parts, c.Name+"="+c.Value)
+	}
+	return strings.Join(parts, "; ")
+}
+
+// set inserts or replaces a single session cookie for a host.
 func (j *persistentJar) set(host, name, value string) {
 	j.mu.Lock()
 	defer j.mu.Unlock()
@@ -116,25 +215,28 @@ func (j *persistentJar) set(host, name, value string) {
 	j.persistLocked()
 }
 
-// get returns the value of a cookie for a host (path is ignored, all corplink
-// cookies are path "/"), reporting whether it was found.
+// get returns the value of an unexpired cookie for a host.
 func (j *persistentJar) get(host, name string) (string, bool) {
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	if byName, ok := j.store[host]; ok {
-		if c, ok := byName[name]; ok {
+		if c, ok := byName[name]; ok && !c.expiredAt(time.Now()) {
 			return c.Value, true
 		}
 	}
 	return "", false
 }
 
-// copyHost copies all of src's cookies onto dst, so the authenticated session
-// follows when the request host is rewritten to a node IP.
+// copyHost copies all unexpired cookies from src onto dst without persisting yet
+// (caller may merge probe Set-Cookie headers before saving, or call copyAndPersist).
 func (j *persistentJar) copyHost(src, dst string) {
 	j.mu.Lock()
 	defer j.mu.Unlock()
+	now := time.Now()
 	for _, c := range j.store[src] {
+		if c.expiredAt(now) {
+			continue
+		}
 		c.Host = dst
 		j.setLocked(c)
 	}

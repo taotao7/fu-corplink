@@ -84,7 +84,7 @@ func run(listen, configPath string) error {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	_ = mgr.Disconnect(ctx)
+	_ = mgr.Shutdown(ctx)
 	return httpServer.Shutdown(ctx)
 }
 

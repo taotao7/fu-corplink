@@ -58,15 +58,16 @@ func directTCPDial(ctx context.Context, network, addr string) (net.Conn, error) 
 type TcpBind struct {
 	connMu     sync.Mutex
 	tcpConnMap common.SyncMap[string, *tcpConnState]
-	listener   *net.TCPListener
 
 	// dial overrides how outbound TCP connections to peers are established.
 	// When nil, connections are dialed directly via net.DialTCP.
 	dial tcpDialer
 
 	dataPool  sync.Pool
+	closeMu   sync.Mutex
 	recvChan  chan *recvData
 	closeChan chan struct{}
+	closed    bool
 }
 
 type tcpConnState struct {
@@ -245,30 +246,13 @@ func tuneTCPConn(conn net.Conn) {
 	}
 }
 
-func (t *TcpBind) accept() {
-	for {
-		conn, err := t.listener.AcceptTCP()
-		if err != nil {
-			return
-		}
-		tuneTCPConn(conn)
-		addrPort := conn.RemoteAddr().(*net.TCPAddr).AddrPort()
-		endpoint := &StdNetEndpoint{AddrPort: addrPort}
-		state := &tcpConnState{conn: conn}
-		t.tcpConnMap.Store(endpoint.DstToString(), state)
-		t.handleConn(state, endpoint)
-	}
-}
-
 func (t *TcpBind) Open(port uint16) (fns []ReceiveFunc, actualPort uint16, err error) {
+	t.closeMu.Lock()
 	t.recvChan = make(chan *recvData, tcpReceiveQueueSize)
 	t.closeChan = make(chan struct{})
+	t.closed = false
+	t.closeMu.Unlock()
 
-	t.listener, err = net.ListenTCP("tcp", &net.TCPAddr{Port: int(port)})
-	if err != nil {
-		return nil, 0, err
-	}
-	go t.accept()
 	fn := t.makeReceive()
 	return []ReceiveFunc{fn}, port, nil
 }
@@ -276,18 +260,18 @@ func (t *TcpBind) Open(port uint16) (fns []ReceiveFunc, actualPort uint16, err e
 func (t *TcpBind) Close() error {
 	var err error
 	t.tcpConnMap.Range(func(endpoint string, v *tcpConnState) bool {
-		e := v.conn.Close()
-		if e != nil {
+		if e := v.conn.Close(); e != nil {
 			err = e
 		}
+		t.tcpConnMap.Delete(endpoint)
 		return true
 	})
-	if t.listener != nil {
-		_ = t.listener.Close()
-	}
-	if t.closeChan != nil {
+	t.closeMu.Lock()
+	if t.closeChan != nil && !t.closed {
 		close(t.closeChan)
+		t.closed = true
 	}
+	t.closeMu.Unlock()
 	return err
 }
 
@@ -322,7 +306,9 @@ func (t *TcpBind) getConn(endpoint Endpoint) (*tcpConnState, error) {
 	if dial == nil {
 		dial = directTCPDial
 	}
-	nc, err := dial(context.Background(), "tcp", addr.String())
+	dctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	nc, err := dial(dctx, "tcp", addr.String())
 	if err != nil {
 		return nil, err
 	}
@@ -352,7 +338,11 @@ func (t *TcpBind) Send(bufs [][]byte, endpoint Endpoint) error {
 		return nil
 	}
 	state.writeMu.Lock()
+	_ = state.conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
 	_, err = buffers.WriteTo(state.conn)
+	if err == nil {
+		_ = state.conn.SetWriteDeadline(time.Time{})
+	}
 	state.writeMu.Unlock()
 	if err != nil {
 		t.deleteConn(endpoint, state)

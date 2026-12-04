@@ -91,9 +91,9 @@ cd web/ui && npm run build   # tsc 严格检查 + vite 构建
 
 ## 协议要点（实现参考）
 
-- **签名**：没有 HMAC 签名。鉴权靠 cookie jar 会话 + 从 `csrf-token` cookie 复制到同名 header（双提交）+ 固定 `User-Agent`。
-- **密码**：`feilian` 平台发送 `sha256(password)`；`feilian_v1` 发送 AES-256-CBC 加密（key=`hex(md5("9007199254740991"))`，iv=`hex(sha1(key))[:16]`，PKCS7，结果 hex）。
-- **2FA**：标准 TOTP（HMAC-SHA1，6 位，30s），密钥来自登录后 `/api/v2/p/otp` 的 otpauth uri；用服务器 `Date` 头校正时钟偏移。
-- **连接**：`/vpn/conn` 用我方公钥 + OTP 换 wg 握手信息；`route_mode=full` 用 `vpn_route_full`，`split` 用 `vpn_route_split`；自动把对端 endpoint IP 从 AllowedIPs 里裁掉以避免路由环。
+- **签名与鉴权**：同步 `corplink-rs` v0.5.6+ 请求签名（`internal/corplink/sign.go`）：HKDF-SHA256 派生设备密钥 + HMAC-SHA256 + Protobuf `"v1;" + base64` `sign` 头（`ListVPN=510`、`ConnectVPN=542`），`/vpn/conn` 携带 `jwt-token` 头（取自 `vpn-token` cookie），Cookie 头保持原始 UTF-8 字节序并与 `csrf-token` 头双提交。
+- **密码**：`feilian` 平台发送 `sha256(password)`；`feilian_v1` 发送 AES-256-CBC 加密（支持 `account_type` 配置，默认 `userid`）。
+- **2FA**：标准 TOTP（HMAC-SHA1，6 位，30s），密钥来自登录返回 URL 或 `/api/v2/p/otp` 的 otpauth uri；用服务器 `Date` 头校正时钟偏移。
+- **连接与路由**：并发探测节点延迟并隔离非中选节点 Cookie；支持 `full` / `split`、`vpn_additional_routes`、`vpn_additional_domains`（含内网域名隧道内二阶段 DNS 解析）、`vpn_allowed_routes`、`vpn_disallowed_routes`，无 IPv6 隧道地址时自动过滤 IPv6 路由，自动裁剪对端 endpoint IP 避免路由环。
 - **数据面**：wireguard-go 的 gVisor netstack 模式，零特权；通过 wg-go UAPI 配置（`private_key`/`public_key`/`endpoint`/`allowed_ip`/`persistent_keepalive_interval=10`）。
 ```

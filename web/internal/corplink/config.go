@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 )
 
 // Route modes select which route list returned by the server is applied to the
@@ -36,6 +37,7 @@ const (
 const (
 	defaultDeviceName  = "DollarOS"
 	defaultSocksListen = "0.0.0.0:8989"
+	defaultAccountType = "userid"
 	cookieFileSuffix   = "cookies.json"
 )
 
@@ -49,6 +51,8 @@ type Config struct {
 	Username    string `json:"username"`
 	Password    string `json:"password,omitempty"`
 	Platform    string `json:"platform,omitempty"`
+	AccountType string `json:"account_type,omitempty"`
+	PollTPSAuth bool   `json:"poll_tps_auth,omitempty"`
 	Code        string `json:"code,omitempty"` // base32 TOTP secret
 	Server      string `json:"server,omitempty"`
 
@@ -62,12 +66,16 @@ type Config struct {
 	PublicKey  string `json:"public_key,omitempty"`
 	PrivateKey string `json:"private_key,omitempty"`
 
-	// node selection
-	VPNServerID       int    `json:"vpn_server_id"`
-	VPNServerName     string `json:"vpn_server_name,omitempty"`
-	VPNSelectStrategy string `json:"vpn_select_strategy,omitempty"`
-	RouteMode         string `json:"route_mode,omitempty"`
-	ForceProtocol     string `json:"force_protocol,omitempty"`
+	// node selection & route policy
+	VPNServerID          int       `json:"vpn_server_id"`
+	VPNServerName        string    `json:"vpn_server_name,omitempty"`
+	VPNSelectStrategy    string    `json:"vpn_select_strategy,omitempty"`
+	RouteMode            string    `json:"route_mode,omitempty"`
+	VPNAdditionalRoutes  []string  `json:"vpn_additional_routes,omitempty"`
+	VPNAdditionalDomains []string  `json:"vpn_additional_domains,omitempty"`
+	VPNAllowedRoutes     *[]string `json:"vpn_allowed_routes,omitempty"`
+	VPNDisallowedRoutes  []string  `json:"vpn_disallowed_routes,omitempty"`
+	ForceProtocol        string    `json:"force_protocol,omitempty"`
 
 	// proxy (data plane) — the mixed HTTP/SOCKS5 listener
 	SocksListen      string `json:"socks_listen,omitempty"`
@@ -77,12 +85,8 @@ type Config struct {
 	ProxyPassword    string `json:"proxy_password,omitempty"`
 
 	// UpstreamProxy routes ALL of fu-corplink's own egress — the corplink API
-	// calls, DNS resolution and the WireGuard transport (UDP via SOCKS5 UDP
-	// ASSOCIATE, TCP via CONNECT) — through an upstream HTTP/SOCKS5 proxy. This
-	// lets fu-corplink coexist with a host-layer TUN VPN (e.g. Stash/Clash) that
-	// otherwise captures fu-corplink's outbound packets on the default route.
-	// When set, point it at the TUN VPN's local mixed-port (e.g. the host's
-	// http://<gateway>:7890). Empty disables routing (default behavior).
+	// calls, DNS resolution and the WireGuard transport (TCP via CONNECT /
+	// SOCKS5) — through an upstream HTTP/SOCKS5 proxy.
 	UpstreamProxy string `json:"upstream_proxy,omitempty"`
 
 	// admin (control plane auth gate)
@@ -94,9 +98,129 @@ type Config struct {
 	StrictMode bool `json:"strict_mode,omitempty"`
 
 	// runtime-only, never serialized
-	upstreamProxy *UpstreamProxyConfig
+	upstreamProxy atomic.Pointer[UpstreamProxyConfig]
 	path          string
 	mu            sync.Mutex
+}
+
+// ConfigSnapshot is a value copy of Config's serializable fields safe to read
+// without holding Config.mu.
+type ConfigSnapshot struct {
+	CompanyName          string
+	Username             string
+	Password             string
+	Platform             string
+	AccountType          string
+	PollTPSAuth          bool
+	Code                 string
+	Server               string
+	DeviceName           string
+	DeviceID             string
+	AndroidRelease       string
+	SecurityPatch        string
+	PublicKey            string
+	PrivateKey           string
+	VPNServerID          int
+	VPNServerName        string
+	VPNSelectStrategy    string
+	RouteMode            string
+	VPNAdditionalRoutes  []string
+	VPNAdditionalDomains []string
+	VPNAllowedRoutes     *[]string
+	VPNDisallowedRoutes  []string
+	ForceProtocol        string
+	SocksListen          string
+	SocksUDPEnabled      bool
+	ProxyAuthEnabled     bool
+	ProxyUsername        string
+	ProxyPassword        string
+	UpstreamProxy        string
+	AdminAuthEnabled     bool
+	AdminUsername        string
+	AdminPassword        string
+	StrictMode           bool
+}
+
+func cloneStrings(in []string) []string {
+	if in == nil {
+		return nil
+	}
+	out := make([]string, len(in))
+	copy(out, in)
+	return out
+}
+
+func cloneStringsPtr(in *[]string) *[]string {
+	if in == nil {
+		return nil
+	}
+	cp := make([]string, len(*in))
+	copy(cp, *in)
+	return &cp
+}
+
+// Snapshot returns an immutable copy of all configuration fields under lock.
+func (c *Config) Snapshot() ConfigSnapshot {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return ConfigSnapshot{
+		CompanyName:          c.CompanyName,
+		Username:             c.Username,
+		Password:             c.Password,
+		Platform:             c.Platform,
+		AccountType:          c.AccountType,
+		PollTPSAuth:          c.PollTPSAuth,
+		Code:                 c.Code,
+		Server:               c.Server,
+		DeviceName:           c.DeviceName,
+		DeviceID:             c.DeviceID,
+		AndroidRelease:       c.AndroidRelease,
+		SecurityPatch:        c.SecurityPatch,
+		PublicKey:            c.PublicKey,
+		PrivateKey:           c.PrivateKey,
+		VPNServerID:          c.VPNServerID,
+		VPNServerName:        c.VPNServerName,
+		VPNSelectStrategy:    c.VPNSelectStrategy,
+		RouteMode:            c.RouteMode,
+		VPNAdditionalRoutes:  cloneStrings(c.VPNAdditionalRoutes),
+		VPNAdditionalDomains: cloneStrings(c.VPNAdditionalDomains),
+		VPNAllowedRoutes:     cloneStringsPtr(c.VPNAllowedRoutes),
+		VPNDisallowedRoutes:  cloneStrings(c.VPNDisallowedRoutes),
+		ForceProtocol:        c.ForceProtocol,
+		SocksListen:          c.SocksListen,
+		SocksUDPEnabled:      c.SocksUDPEnabled,
+		ProxyAuthEnabled:     c.ProxyAuthEnabled,
+		ProxyUsername:        c.ProxyUsername,
+		ProxyPassword:        c.ProxyPassword,
+		UpstreamProxy:        c.UpstreamProxy,
+		AdminAuthEnabled:     c.AdminAuthEnabled,
+		AdminUsername:        c.AdminUsername,
+		AdminPassword:        c.AdminPassword,
+		StrictMode:           c.StrictMode,
+	}
+}
+
+// RouteModeOrDefault returns the configured route mode or the default ("full").
+func (s ConfigSnapshot) RouteModeOrDefault() string {
+	if s.RouteMode == RouteModeSplit {
+		return RouteModeSplit
+	}
+	return RouteModeFull
+}
+
+// AccountTypeOrDefault returns the configured feilian_v1 account_type or "userid".
+func (s ConfigSnapshot) AccountTypeOrDefault() string {
+	if t := strings.TrimSpace(s.AccountType); t != "" {
+		return t
+	}
+	return defaultAccountType
+}
+
+// Mutate runs fn while holding c.mu.
+func (c *Config) Mutate(fn func(c *Config)) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	fn(c)
 }
 
 // LoadConfig reads the config from file, applying defaults and persisting back
@@ -124,11 +248,9 @@ func LoadConfig(path string) (*Config, error) {
 			return nil, err
 		}
 	}
-	// Parse the upstream proxy once at load. Failures here are non-fatal: a
-	// malformed proxy URL is logged-and-ignored rather than preventing startup.
 	if c.UpstreamProxy != "" {
 		if up, perr := ParseUpstreamProxy(c.UpstreamProxy); perr == nil {
-			c.upstreamProxy = up
+			c.upstreamProxy.Store(up)
 		}
 	}
 	return c, nil
@@ -178,8 +300,6 @@ func (c *Config) ensureDefaults() (bool, error) {
 	return changed, nil
 }
 
-// initAndroidDevice picks a plausible Android model/patch level the first time,
-// used by the device-report body sent to the server.
 func (c *Config) initAndroidDevice(changed *bool) {
 	if c.AndroidRelease == "" {
 		c.AndroidRelease = androidModels[0].release
@@ -193,7 +313,8 @@ func (c *Config) initAndroidDevice(changed *bool) {
 
 // Validate checks the minimal required fields for the client to operate.
 func (c *Config) Validate() error {
-	if c.PrivateKey == "" || c.PublicKey == "" {
+	snap := c.Snapshot()
+	if snap.PrivateKey == "" || snap.PublicKey == "" {
 		return fmt.Errorf("wireguard keypair missing")
 	}
 	return nil
@@ -220,10 +341,13 @@ func (c *Config) Save() error {
 // Path returns the config file path.
 func (c *Config) Path() string { return c.path }
 
-// UpstreamProxyConfig returns the parsed upstream proxy (may be nil). It is the
-// authoritative source for WG transport routing; Client.SetUpstreamProxy keeps
-// it in sync with config changes.
-func (c *Config) UpstreamProxyConfig() *UpstreamProxyConfig { return c.upstreamProxy }
+// UpstreamProxyConfig returns the parsed upstream proxy (may be nil).
+func (c *Config) UpstreamProxyConfig() *UpstreamProxyConfig { return c.upstreamProxy.Load() }
+
+// setUpstreamProxyConfig atomically stores the parsed upstream proxy.
+func (c *Config) setUpstreamProxyConfig(up *UpstreamProxyConfig) {
+	c.upstreamProxy.Store(up)
+}
 
 // CookieFile returns the sibling cookie jar path used to persist the session.
 func (c *Config) CookieFile() string {
@@ -236,18 +360,10 @@ func (c *Config) CookieFile() string {
 
 // RouteModeOrDefault returns the configured route mode or the default.
 func (c *Config) RouteModeOrDefault() string {
-	if c.RouteMode == RouteModeSplit {
-		return RouteModeSplit
-	}
-	return RouteModeFull
+	return c.Snapshot().RouteModeOrDefault()
 }
 
-// deviceReportBody returns the device fingerprint fields reported to the server.
-func (c *Config) deviceReportBody() map[string]any {
-	return map[string]any{
-		"device_id":       c.DeviceID,
-		"device_name":     c.DeviceName,
-		"android_release": c.AndroidRelease,
-		"security_patch":  c.SecurityPatch,
-	}
+// AccountTypeOrDefault returns the configured feilian_v1 account_type or "userid".
+func (c *Config) AccountTypeOrDefault() string {
+	return c.Snapshot().AccountTypeOrDefault()
 }

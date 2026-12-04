@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"net/url"
@@ -16,6 +17,8 @@ import (
 	"sync"
 	"time"
 )
+
+const vpnProbeTimeout = 10 * time.Second
 
 // errLoggedOut signals that the server reported the session as logged out and
 // the caller should reset state and (optionally) retry after re-login.
@@ -29,98 +32,98 @@ func IsLoggedOut(err error) bool {
 	return errors.As(err, &e)
 }
 
-// Client speaks the corplink protocol for a single configured account. It is
-// safe for sequential use; the owning Manager serializes access.
+// Client speaks the corplink protocol for a single configured account.
 type Client struct {
-	conf *Config
-	hc   *http.Client
-	jar  *persistentJar
+	conf    *Config
+	hc      *http.Client
+	probeHC *http.Client
+	jar     *persistentJar
 
 	mu            sync.Mutex
 	timeOffsetSec int    // server clock skew, from the Date header
 	vpnBase       string // current VPN-node base url for data-plane calls
-
-	probeMu sync.Mutex // serializes latency probes (shared vpnBase/cookies)
 }
 
 // NewClient builds a client from config, loading any persisted cookie jar and
-// seeding the device cookies / csrf header.
+// seeding the device cookies. Note: hc.Jar is intentionally nil so request()
+// controls raw Cookie header bytes deterministically for request signing.
 func NewClient(conf *Config) (*Client, error) {
 	jar := newPersistentJar(conf.CookieFile())
 
 	c := &Client{
 		conf: conf,
 		jar:  jar,
-		hc: &http.Client{
-			Timeout: 15 * time.Second,
-			Jar:     jar,
-			Transport: &http.Transport{
-				// the corplink gateway presents a cert signed by its own CA
-				TLSClientConfig: &tls.Config{InsecureSkipVerify: true}, //nolint:gosec
-			},
-			CheckRedirect: func(*http.Request, []*http.Request) error {
-				return http.ErrUseLastResponse
-			},
-		},
 	}
-	if conf.Server != "" {
-		c.seedDeviceCookies()
+	tr := &http.Transport{
+		Proxy: c.proxyFunc,
+		// the corplink gateway presents a cert signed by its own CA
+		TLSClientConfig: &tls.Config{InsecureSkipVerify: true}, //nolint:gosec
 	}
-	c.applyUpstreamProxy()
+	noRedirect := func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
+	c.hc = &http.Client{
+		Timeout:       15 * time.Second,
+		Transport:     tr,
+		CheckRedirect: noRedirect,
+	}
+	c.probeHC = &http.Client{
+		Timeout:       vpnProbeTimeout,
+		Transport:     tr,
+		CheckRedirect: noRedirect,
+	}
+	if snap := conf.Snapshot(); snap.Server != "" {
+		c.seedDeviceCookies(snap.Server, snap.DeviceID, snap.DeviceName)
+	}
 	return c, nil
 }
 
-// applyUpstreamProxy reconfigures the HTTP transport to route API calls through
-// the configured upstream proxy (or directly when none is set). No-op safe to
-// call repeatedly; invoked at construction and whenever the config changes.
-func (c *Client) applyUpstreamProxy() {
-	proxyURL := c.conf.upstreamProxy.ProxyURL()
-	tr, ok := c.hc.Transport.(*http.Transport)
-	if !ok {
-		return
+func (c *Client) proxyFunc(*http.Request) (*url.URL, error) {
+	up := c.conf.UpstreamProxyConfig()
+	if up == nil || !up.Enabled() {
+		return nil, nil
 	}
-	if proxyURL == nil {
-		tr.Proxy = nil
-		return
-	}
-	tr.Proxy = http.ProxyURL(proxyURL)
+	return up.ProxyURL(), nil
 }
 
-// SetUpstreamProxy parses raw and applies it to the HTTP transport. An empty
-// raw clears any previously configured proxy. The parsed config is stored on
-// the shared config so the WireGuard transport picks it up on connect.
+// SetUpstreamProxy parses raw and stores it atomically on the shared config so
+// both API calls and subsequent WireGuard tunnels pick it up safely.
 func (c *Client) SetUpstreamProxy(raw string) error {
 	cfg, err := ParseUpstreamProxy(raw)
 	if err != nil {
 		return err
 	}
-	c.conf.upstreamProxy = cfg
-	c.applyUpstreamProxy()
+	c.conf.setUpstreamProxyConfig(cfg)
 	return nil
 }
 
 // UpstreamProxy returns the active upstream proxy config (may be nil).
 func (c *Client) UpstreamProxy() *UpstreamProxyConfig {
-	return c.conf.upstreamProxy
+	return c.conf.UpstreamProxyConfig()
 }
 
 // SetServer sets (or changes) the company server base url and seeds the device
 // cookies for it.
 func (c *Client) SetServer(server string) {
-	c.conf.Server = server
-	c.seedDeviceCookies()
+	var devID, devName string
+	c.conf.Mutate(func(cfg *Config) {
+		cfg.Server = server
+		devID = cfg.DeviceID
+		devName = cfg.DeviceName
+	})
+	c.seedDeviceCookies(server, devID, devName)
 }
 
-func (c *Client) seedDeviceCookies() {
-	host, err := hostOf(c.conf.Server)
+func (c *Client) seedDeviceCookies(server, deviceID, deviceName string) {
+	host, err := hostOf(server)
 	if err != nil {
 		return
 	}
-	if c.conf.DeviceID != "" {
-		c.jar.set(host, "device_id", c.conf.DeviceID)
+	if deviceID != "" {
+		c.jar.set(host, "device_id", deviceID)
 	}
-	if c.conf.DeviceName != "" {
-		c.jar.set(host, "device_name", c.conf.DeviceName)
+	if deviceName != "" {
+		c.jar.set(host, "device_name", deviceName)
 	}
 }
 
@@ -135,11 +138,11 @@ func hostOf(rawURL string) (string, error) {
 	return u.Hostname(), nil
 }
 
-// request issues an API call and decodes the standard envelope. A GET is used
-// when body is nil, otherwise a JSON POST. The csrf-token header is attached
-// from the session cookie when present.
+// request issues an API call, attaches deterministic cookies / csrf-token /
+// jwt-token / v1 request signature headers, and decodes the standard envelope.
 func (c *Client) request(ctx context.Context, api apiName, body map[string]any, out any) (*rawResp, error) {
-	base := c.conf.Server
+	snap := c.conf.Snapshot()
+	base := snap.Server
 	if api.isVPNScoped() {
 		c.mu.Lock()
 		base = c.vpnBase
@@ -149,26 +152,74 @@ func (c *Client) request(ctx context.Context, api apiName, body map[string]any, 
 		return nil, fmt.Errorf("server url missing for %s", api)
 	}
 	reqURL := api.renderURL(base)
-
-	var req *http.Request
-	var err error
-	if body != nil {
-		buf, mErr := json.Marshal(body)
-		if mErr != nil {
-			return nil, fmt.Errorf("serialize body for %s: %w", api, mErr)
-		}
-		req, err = http.NewRequestWithContext(ctx, http.MethodPost, reqURL, bytes.NewReader(buf))
-		if err == nil {
-			req.Header.Set("Content-Type", "application/json")
-		}
-	} else {
-		req, err = http.NewRequestWithContext(ctx, http.MethodGet, reqURL, nil)
+	parsedURL, err := url.Parse(reqURL)
+	if err != nil {
+		return nil, fmt.Errorf("invalid url for %s: %w", api, err)
 	}
+
+	var bodyBytes []byte
+	method := http.MethodGet
+	if body != nil {
+		method = http.MethodPost
+		bodyBytes, err = json.Marshal(body)
+		if err != nil {
+			return nil, fmt.Errorf("serialize body for %s: %w", api, err)
+		}
+	}
+
+	host := parsedURL.Hostname()
+	cookieHdr := c.jar.cookieHeader(host)
+	csrfToken, _ := c.jar.get(host, "csrf-token")
+
+	// Official /vpn/conn sends signing field 9 as jwt-token (read once so the
+	// signed value and transmitted header never diverge).
+	jwtToken := ""
+	if api == apiConnectVPN {
+		tok, ok := c.jar.get(host, "vpn-token")
+		if !ok || tok == "" {
+			return nil, fmt.Errorf("vpn-token cookie missing; required for connect request signing")
+		}
+		jwtToken = tok
+	}
+
+	signHdr, err := signRequest(api, signInputs{
+		companyName: snap.CompanyName,
+		deviceID:    snap.DeviceID,
+		method:      method,
+		url:         parsedURL,
+		body:        bodyBytes,
+		cookieBytes: []byte(cookieHdr),
+		csrfToken:   csrfToken,
+		jwtToken:    jwtToken,
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	var bodyReader io.Reader
+	if body != nil {
+		bodyReader = bytes.NewReader(bodyBytes)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, reqURL, bodyReader)
 	if err != nil {
 		return nil, err
 	}
 	req.Header.Set("User-Agent", userAgent)
-	c.attachCSRF(req, base)
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	if cookieHdr != "" {
+		req.Header["Cookie"] = []string{cookieHdr}
+	}
+	if csrfToken != "" {
+		req.Header.Set("csrf-token", csrfToken)
+	}
+	if jwtToken != "" {
+		req.Header.Set("jwt-token", jwtToken)
+	}
+	if signHdr != "" {
+		req.Header.Set("sign", signHdr)
+	}
 
 	resp, err := c.hc.Do(req)
 	if err != nil {
@@ -176,6 +227,7 @@ func (c *Client) request(ctx context.Context, api apiName, body map[string]any, 
 	}
 	defer resp.Body.Close()
 
+	c.jar.SetCookies(parsedURL, resp.Cookies())
 	c.parseTimeOffset(resp)
 
 	if resp.StatusCode >= 400 {
@@ -202,18 +254,6 @@ func (c *Client) request(ctx context.Context, api apiName, body map[string]any, 
 	return &raw, nil
 }
 
-// attachCSRF copies the csrf-token cookie into the matching header, which the
-// server validates as a double-submit token on state-changing endpoints.
-func (c *Client) attachCSRF(req *http.Request, base string) {
-	host, err := hostOf(base)
-	if err != nil {
-		return
-	}
-	if token, ok := c.jar.get(host, "csrf-token"); ok {
-		req.Header.Set("csrf-token", token)
-	}
-}
-
 // parseTimeOffset records the difference between server and local time from the
 // HTTP Date header, so TOTP codes can be corrected for clock skew.
 func (c *Client) parseTimeOffset(resp *http.Response) {
@@ -236,9 +276,7 @@ func GetCompany(ctx context.Context, code string) (*respCompany, error) {
 }
 
 // GetCompanyWithProxy is like GetCompany but routes the dispatch lookup through
-// the given upstream proxy. Needed because the dispatch endpoint resolves to a
-// TUN VPN's fake-ip when one is active, and the raw request would otherwise be
-// captured by its default route.
+// the given upstream proxy.
 func GetCompanyWithProxy(ctx context.Context, code string, proxy *UpstreamProxyConfig) (*respCompany, error) {
 	tr := &http.Transport{
 		TLSClientConfig: &tls.Config{InsecureSkipVerify: true}, //nolint:gosec
@@ -303,7 +341,6 @@ func (c *Client) GetLoginMethods(ctx context.Context) (*LoginMethods, error) {
 		LoginEnableLDAP: lm.LoginEnableLDAP,
 		LoginEnable:     lm.LoginEnable,
 	}
-	// SSO options are best-effort; ignore failures.
 	var tps []respTpsLoginMethod
 	if _, err := c.request(ctx, apiTpsLoginMethod, nil, &tps); err == nil {
 		for _, t := range tps {
@@ -313,19 +350,35 @@ func (c *Client) GetLoginMethods(ctx context.Context) (*LoginMethods, error) {
 	return out, nil
 }
 
-// LoginWithPassword performs a password login for the corplink or ldap
-// platform. For corplink the password is sha256-hashed (unless already a 64-char
-// hash); for ldap it is sent as-is with platform=ldap.
-func (c *Client) LoginWithPassword(ctx context.Context, username, password, platform string) error {
+// LoginWithPassword performs a password login for feilian, feilian_v1, or ldap.
+// accountType (when non-empty) overrides the feilian_v1 account_type ("userid"
+// by default, e.g. "email").
+func (c *Client) LoginWithPassword(ctx context.Context, username, password, platform string, accountType ...string) error {
 	if platform == "" {
 		platform = PlatformCorplink
 	}
-	c.conf.Username = username
-	c.conf.Platform = platform
+	accType := ""
+	if len(accountType) > 0 {
+		accType = strings.TrimSpace(accountType[0])
+	}
+	c.conf.Mutate(func(cfg *Config) {
+		cfg.Username = username
+		cfg.Platform = platform
+		if accType != "" {
+			cfg.AccountType = accType
+		}
+	})
 
 	if platform == PlatformCorplinkV1 {
 		return c.loginV1(ctx, username, password)
 	}
+
+	// Match corplink-rs: pre-login /api/lookup seeds expected session state on
+	// deployments that enforce lookup-before-login.
+	_, _ = c.request(ctx, apiCorplinkLoginMethod, map[string]any{
+		"forget_password": false,
+		"user_name":       username,
+	}, nil)
 
 	body := map[string]any{"user_name": username}
 	switch platform {
@@ -349,7 +402,7 @@ func (c *Client) LoginWithPassword(ctx context.Context, username, password, plat
 	if raw.Code != 0 {
 		return errors.New(orDefault(raw.Message, "login with password failed"))
 	}
-	return c.finalizeLogin(ctx)
+	return c.finalizeLoginWithURL(ctx, login.URL)
 }
 
 // loginV1 performs the newer feilian v1 login with an AES-encrypted password.
@@ -363,7 +416,7 @@ func (c *Client) loginV1(ctx context.Context, username, password string) error {
 	}
 	body := map[string]any{
 		"login_scene":  PlatformCorplink,
-		"account_type": "userid",
+		"account_type": c.conf.AccountTypeOrDefault(),
 		"account":      username,
 		"password":     enc,
 	}
@@ -378,12 +431,12 @@ func (c *Client) loginV1(ctx context.Context, username, password string) error {
 	if v1.Result != "success" {
 		return fmt.Errorf("v1 login returned unexpected result: %s", v1.Result)
 	}
-	return c.finalizeLogin(ctx)
+	return c.finalizeLoginWithURL(ctx, "")
 }
 
 // RequestEmailCode asks the server to send a login code to the user's email.
 func (c *Client) RequestEmailCode(ctx context.Context, username string) error {
-	c.conf.Username = username
+	c.conf.Mutate(func(cfg *Config) { cfg.Username = username })
 	body := map[string]any{
 		"forget_password": false,
 		"code_type":       "email",
@@ -395,7 +448,7 @@ func (c *Client) RequestEmailCode(ctx context.Context, username string) error {
 
 // LoginWithEmail verifies an emailed login code.
 func (c *Client) LoginWithEmail(ctx context.Context, username, code string) error {
-	c.conf.Username = username
+	c.conf.Mutate(func(cfg *Config) { cfg.Username = username })
 	body := map[string]any{
 		"forget_password": false,
 		"code_type":       "email",
@@ -409,31 +462,50 @@ func (c *Client) LoginWithEmail(ctx context.Context, username, code string) erro
 	if raw.Code != 0 {
 		return fmt.Errorf("failed to login with email code: %s", orDefault(raw.Message, "unknown error"))
 	}
-	return c.finalizeLogin(ctx)
+	return c.finalizeLoginWithURL(ctx, login.URL)
 }
 
-// CheckTpsToken polls a third-party login token, returning the redirect url
-// once the SSO flow is confirmed.
-func (c *Client) CheckTpsToken(ctx context.Context, token string) (string, error) {
+// CheckTpsToken checks a third-party SSO login token once.
+// Returns (redirectURL, pending, err): pending is true ONLY when the server
+// reports code 3040 or "用户未登录" (awaiting browser approval); any other
+// non-zero code (e.g. invalidated/expired ticket) returns a real error.
+func (c *Client) CheckTpsToken(ctx context.Context, token string, alias ...string) (string, bool, error) {
 	body := map[string]any{"token": token}
 	var login respLogin
 	raw, err := c.request(ctx, apiTpsTokenCheck, body, &login)
 	if err != nil {
-		return "", err
+		return "", false, err
 	}
 	if raw.Code != 0 {
-		return "", errors.New(orDefault(raw.Message, "tps token check failed"))
+		if raw.Code == 3040 || raw.Message == "用户未登录" {
+			return "", true, nil
+		}
+		return "", false, errors.New(orDefault(raw.Message, fmt.Sprintf("tps token check failed (code %d)", raw.Code)))
 	}
-	return login.URL, nil
+	if len(alias) > 0 && strings.TrimSpace(alias[0]) != "" {
+		p := strings.TrimSpace(alias[0])
+		c.conf.Mutate(func(cfg *Config) { cfg.Platform = p })
+	}
+	if err := c.finalizeLoginWithURL(ctx, login.URL); err != nil {
+		return "", false, err
+	}
+	return login.URL, false, nil
 }
 
-// finalizeLogin marks the session as logged in and best-effort fetches the TOTP
-// secret so 2FA codes can be generated locally on connect.
-func (c *Client) finalizeLogin(ctx context.Context) error {
-	if uri, err := c.requestOtpURI(ctx); err == nil && uri != "" {
-		if secret := otpSecretFromURI(uri); secret != "" {
-			c.conf.Code = secret
+// finalizeLoginWithURL extracts a TOTP secret from loginURL if present, or
+// best-effort fetches /api/v2/p/otp, and persists the config.
+func (c *Client) finalizeLoginWithURL(ctx context.Context, loginURL string) error {
+	secret := ""
+	if loginURL != "" {
+		secret = otpSecretFromURI(loginURL)
+	}
+	if secret == "" {
+		if uri, err := c.requestOtpURI(ctx); err == nil && uri != "" {
+			secret = otpSecretFromURI(uri)
 		}
+	}
+	if secret != "" {
+		c.conf.Mutate(func(cfg *Config) { cfg.Code = secret })
 	}
 	return c.conf.Save()
 }
@@ -462,10 +534,11 @@ func otpSecretFromURI(uri string) string {
 // genOTP generates the current 6-digit TOTP code, corrected for server clock
 // skew. Returns an empty string when no secret is configured.
 func (c *Client) genOTP() (string, error) {
-	if c.conf.Code == "" {
+	code := c.conf.Snapshot().Code
+	if code == "" {
 		return "", nil
 	}
-	key, err := b32Decode(strings.ToUpper(c.conf.Code))
+	key, err := b32Decode(strings.ToUpper(code))
 	if err != nil {
 		return "", fmt.Errorf("decode totp secret: %w", err)
 	}
@@ -476,11 +549,38 @@ func (c *Client) genOTP() (string, error) {
 	return fmt.Sprintf("%06d", slot.code), nil
 }
 
-// HasOTPSecret reports whether a TOTP secret is configured (so the UI knows
-// whether it must prompt for a 2FA code on connect).
-func (c *Client) HasOTPSecret() bool { return c.conf.Code != "" }
+// HasOTPSecret reports whether a TOTP secret is configured.
+func (c *Client) HasOTPSecret() bool { return c.conf.Snapshot().Code != "" }
 
-// --- VPN nodes -----------------------------------------------------------
+// --- VPN nodes & endpoint discovery --------------------------------------
+
+type vpnProbeResult struct {
+	latencyMS int64
+	cookies   []*http.Cookie
+}
+
+// vpnEndpointURL constructs https://<host>:<apiPort> from the server URL's
+// scheme without inheriting any path, query, or fragment from conf.Server.
+func vpnEndpointURL(serverRaw, host string, apiPort uint16) (*url.URL, error) {
+	if serverRaw == "" {
+		return nil, fmt.Errorf("server url is required to configure vpn endpoint")
+	}
+	serverURL, err := url.Parse(serverRaw)
+	if err != nil || serverURL.Scheme == "" || serverURL.Hostname() == "" {
+		return nil, fmt.Errorf("invalid server url %q", serverRaw)
+	}
+	cleanHost := strings.TrimSpace(host)
+	if strings.HasPrefix(cleanHost, "[") && strings.HasSuffix(cleanHost, "]") {
+		cleanHost = cleanHost[1 : len(cleanHost)-1]
+	}
+	if cleanHost == "" {
+		return nil, fmt.Errorf("empty vpn endpoint host")
+	}
+	return &url.URL{
+		Scheme: serverURL.Scheme,
+		Host:   net.JoinHostPort(cleanHost, strconv.Itoa(int(apiPort))),
+	}, nil
+}
 
 // ListVPN fetches the available VPN nodes, filtered to supported protocols.
 func (c *Client) ListVPN(ctx context.Context) ([]VPNInfo, error) {
@@ -506,25 +606,63 @@ func (c *Client) ListVPN(ctx context.Context) ([]VPNInfo, error) {
 	}
 }
 
-// pingNode probes a node's api port (carrying the session cookie) and returns
-// the round-trip latency in ms, or an error on timeout/failure.
-func (c *Client) pingNode(ctx context.Context, ip string, apiPort uint16) (int64, error) {
-	if err := c.setVPNBase(ip, apiPort); err != nil {
-		return 0, err
-	}
-	start := time.Now()
-	raw, err := c.request(ctx, apiPingVPN, nil, nil)
+// pingNode probes a candidate VPN node without mutating c.vpnBase or c.jar, so
+// multiple nodes can be probed in true parallel without polluting cookie state.
+func (c *Client) pingNode(ctx context.Context, host string, apiPort uint16) (*vpnProbeResult, error) {
+	snap := c.conf.Snapshot()
+	endpointURL, err := vpnEndpointURL(snap.Server, host, apiPort)
 	if err != nil {
-		return 0, err
+		return nil, err
+	}
+	serverHost, err := hostOf(snap.Server)
+	if err != nil {
+		return nil, err
+	}
+	cookieHdr := c.jar.cookieHeader(serverHost)
+
+	pctx, cancel := context.WithTimeout(ctx, vpnProbeTimeout)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(pctx, http.MethodGet, apiPingVPN.renderURL(endpointURL.String()), nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("User-Agent", userAgent)
+	if cookieHdr != "" {
+		req.Header["Cookie"] = []string{cookieHdr}
+	}
+
+	started := time.Now()
+	resp, err := c.probeHC.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("vpn probe request failed: %w", err)
+	}
+	defer resp.Body.Close()
+
+	respCookies := resp.Cookies()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, fmt.Errorf("read vpn probe body: %w", err)
+	}
+	latency := time.Since(started).Milliseconds()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("vpn probe returned HTTP %s", resp.Status)
+	}
+	var raw rawResp
+	if err := json.Unmarshal(body, &raw); err != nil {
+		return nil, fmt.Errorf("parse vpn probe response: %w", err)
 	}
 	if raw.Code != 0 {
-		return 0, fmt.Errorf("ping vpn failed with code %d: %s", raw.Code, raw.Message)
+		return nil, fmt.Errorf("ping vpn failed with code %d: %s", raw.Code, raw.Message)
 	}
-	return time.Since(start).Milliseconds(), nil
+	return &vpnProbeResult{
+		latencyMS: latency,
+		cookies:   respCookies,
+	}, nil
 }
 
-// ProbeLatencies pings every node and fills in LatencyMS (-1 on timeout). Nodes
-// are probed concurrently with a bounded worker pool.
+// ProbeLatencies pings every node concurrently (bounded worker pool, lock-free
+// per probe) and fills in LatencyMS (-1 on timeout/error).
 func (c *Client) ProbeLatencies(ctx context.Context, vpns []VPNInfo) []VPNInfo {
 	type result struct {
 		idx     int
@@ -539,11 +677,10 @@ func (c *Client) ProbeLatencies(ctx context.Context, vpns []VPNInfo) []VPNInfo {
 			defer wg.Done()
 			sem <- struct{}{}
 			defer func() { <-sem }()
-			// Probing mutates the shared vpnBase/cookies, so serialize via the
-			// client mutex per probe.
-			latency, err := c.pingNodeLocked(ctx, v.IP, v.APIPort)
-			if err != nil {
-				latency = -1
+			res, err := c.pingNode(ctx, v.IP, v.APIPort)
+			latency := int64(-1)
+			if err == nil {
+				latency = res.latencyMS
 			}
 			results <- result{idx: idx, latency: latency}
 		}(i, vpns[i])
@@ -555,33 +692,28 @@ func (c *Client) ProbeLatencies(ctx context.Context, vpns []VPNInfo) []VPNInfo {
 	return vpns
 }
 
-// pingNodeLocked serializes a probe so concurrent calls don't race on the
-// shared vpnBase / cookie jar.
-func (c *Client) pingNodeLocked(ctx context.Context, ip string, apiPort uint16) (int64, error) {
-	c.probeMu.Lock()
-	defer c.probeMu.Unlock()
-	return c.pingNode(ctx, ip, apiPort)
-}
-
-// setVPNBase rewrites the data-plane base url to a node IP and copies the
-// authenticated session cookies from the server host to that IP.
-func (c *Client) setVPNBase(ip string, apiPort uint16) error {
-	u, err := url.Parse(c.conf.Server)
+// prepareVPNEndpoint copies unexpired control-plane cookies from conf.Server
+// onto the selected VPN node host and sets c.vpnBase for subsequent data-plane
+// calls.
+func (c *Client) prepareVPNEndpoint(host string, apiPort uint16) (*url.URL, error) {
+	serverRaw := c.conf.Snapshot().Server
+	endpointURL, err := vpnEndpointURL(serverRaw, host, apiPort)
 	if err != nil {
-		return fmt.Errorf("invalid server url: %w", err)
+		return nil, err
 	}
-	srcHost := u.Hostname()
-	u.Host = net.JoinHostPort(ip, strconv.Itoa(int(apiPort)))
-	c.jar.copyHost(srcHost, ip)
+	srcHost, err := hostOf(serverRaw)
+	if err != nil {
+		return nil, err
+	}
+	c.jar.copyHost(srcHost, endpointURL.Hostname())
 	c.mu.Lock()
-	c.vpnBase = strings.TrimRight(u.String(), "/")
+	c.vpnBase = strings.TrimRight(endpointURL.String(), "/")
 	c.mu.Unlock()
-	return nil
+	return endpointURL, nil
 }
 
-// FetchPeerInfo performs the WireGuard handshake exchange with a node, sending
-// our public key plus a generated/explicit OTP. otpOverride, when non-empty,
-// is used instead of the locally generated code.
+// FetchPeerInfo performs the signed WireGuard handshake exchange with the
+// active node, sending our public key, OTP, and jwt-token header.
 func (c *Client) FetchPeerInfo(ctx context.Context, otpOverride string) (*respWgInfo, error) {
 	otp := otpOverride
 	if otp == "" {
@@ -590,8 +722,9 @@ func (c *Client) FetchPeerInfo(ctx context.Context, otpOverride string) (*respWg
 			return nil, err
 		}
 	}
+	pubKey := c.conf.Snapshot().PublicKey
 	body := map[string]any{
-		"public_key": c.conf.PublicKey,
+		"public_key": pubKey,
 		"otp":        otp,
 	}
 	var info respWgInfo
@@ -609,10 +742,17 @@ func (c *Client) FetchPeerInfo(ctx context.Context, otpOverride string) (*respWg
 	}
 }
 
-// activateNode prepares the data-plane base for the chosen node (used before
-// FetchPeerInfo when connecting to a pinned node without a latency probe).
-func (c *Client) activateNode(v VPNInfo) error {
-	return c.setVPNBase(v.IP, v.APIPort)
+// activateNode prepares the data-plane base and merges any probe Set-Cookie
+// headers returned by the selected node (such as node-issued vpn-token).
+func (c *Client) activateNode(v VPNInfo, probeCookies []*http.Cookie) error {
+	endpointURL, err := c.prepareVPNEndpoint(v.IP, v.APIPort)
+	if err != nil {
+		return err
+	}
+	if len(probeCookies) > 0 {
+		c.jar.SetCookies(endpointURL, probeCookies)
+	}
+	return nil
 }
 
 // ReportDevice sends a connect (type 100) or disconnect (type 101) status
@@ -626,7 +766,7 @@ func (c *Client) ReportDevice(ctx context.Context, address, mode string, disconn
 	}
 	body := map[string]any{
 		"ip":         address,
-		"public_key": c.conf.PublicKey,
+		"public_key": c.conf.Snapshot().PublicKey,
 		"mode":       mode,
 		"type":       reportType,
 	}
@@ -640,12 +780,25 @@ func (c *Client) ReportDevice(ctx context.Context, address, mode string, disconn
 	return nil
 }
 
-// Logout signs out the current terminal (best-effort), attaching the csrf
-// header explicitly since the endpoint validates it.
+// Logout signs out the current terminal (best-effort) and clears cookies.
 func (c *Client) Logout(ctx context.Context) error {
 	_, err := c.request(ctx, apiLogout, nil, nil)
 	c.jar.clear()
 	return err
+}
+
+// LogoutGraceful performs terminal logout on shutdown when using feilian_v1 so
+// server-side concurrent terminal slots are released cleanly.
+func (c *Client) LogoutGraceful(ctx context.Context) {
+	snap := c.conf.Snapshot()
+	if snap.Platform != PlatformCorplinkV1 || snap.Server == "" {
+		return
+	}
+	if _, err := c.request(ctx, apiLogout, nil, nil); err != nil {
+		log.Printf("feilian_v1 graceful logout failed: %v", err)
+		return
+	}
+	c.jar.clear()
 }
 
 func (c *Client) loggedOut(msg string) error { return &errLoggedOut{msg: msg} }

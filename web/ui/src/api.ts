@@ -74,10 +74,17 @@ export interface Traffic {
 export interface ConfigView {
   socks_listen: string;
   vpn_server_id: number;
+  vpn_server_name: string;
   vpn_select_strategy: string;
   route_mode: string;
+  vpn_additional_routes: string[];
+  vpn_additional_domains: string[];
+  vpn_allowed_routes: string[] | null;
+  vpn_disallowed_routes: string[];
   force_protocol: string;
   upstream_proxy: string;
+  account_type: string;
+  poll_tps_auth: boolean;
   company_name: string;
   username: string;
 }
@@ -129,10 +136,15 @@ export const api = {
   setCompany: (company_name: string) =>
     req<CompanyInfo>("/api/company", { method: "POST", json: { company_name } }),
   loginMethods: () => req<LoginMethods>("/api/login/methods"),
-  loginPassword: (username: string, password: string, platform: string) =>
+  loginPassword: (
+    username: string,
+    password: string,
+    platform: string,
+    account_type?: string
+  ) =>
     req<{ ok?: boolean; need_otp?: boolean }>("/api/login/password", {
       method: "POST",
-      json: { username, password, platform },
+      json: { username, password, platform, account_type: account_type ?? "" },
     }),
   emailRequest: (username: string) =>
     req<{ ok: boolean }>("/api/login/email/request", {
@@ -144,10 +156,11 @@ export const api = {
       method: "POST",
       json: { username, code },
     }),
-  tpsCheck: (token: string) =>
-    req<{ ok: boolean; pending: boolean; url?: string }>(
-      `/api/login/tps/check?token=${encodeURIComponent(token)}`
-    ),
+  tpsCheck: (token: string, alias?: string) =>
+    req<{ ok: boolean; pending: boolean; url?: string }>("/api/login/tps/check", {
+      method: "POST",
+      json: { token, alias: alias ?? "" },
+    }),
   connect: (server_id?: number, otp?: string) =>
     req<{ state: ConnState; need_otp?: boolean }>("/api/connect", {
       method: "POST",

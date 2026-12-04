@@ -39,7 +39,7 @@ func newAdminAuth(conf *corplink.Config) *adminAuth {
 }
 
 // Enabled reports whether admin auth is required.
-func (a *adminAuth) Enabled() bool { return a.conf.AdminAuthEnabled }
+func (a *adminAuth) Enabled() bool { return a.conf.Snapshot().AdminAuthEnabled }
 
 // CheckSession reports whether token maps to a live session.
 func (a *adminAuth) CheckSession(token string) bool {
@@ -69,8 +69,9 @@ func (a *adminAuth) Login(client, username, password string) (string, bool) {
 	if a.lockedLocked(client) {
 		return "", false
 	}
-	userOK := subtle.ConstantTimeCompare([]byte(username), []byte(a.conf.AdminUsername)) == 1
-	passOK := subtle.ConstantTimeCompare([]byte(password), []byte(a.conf.AdminPassword)) == 1
+	snap := a.conf.Snapshot()
+	userOK := subtle.ConstantTimeCompare([]byte(username), []byte(snap.AdminUsername)) == 1
+	passOK := subtle.ConstantTimeCompare([]byte(password), []byte(snap.AdminPassword)) == 1
 	if !userOK || !passOK {
 		a.recordFailureLocked(client)
 		return "", false
@@ -158,7 +159,9 @@ func (m *Manager) Logout(ctx context.Context) error {
 	m.curName = ""
 	m.lastErr = ""
 	m.mu.Unlock()
-	m.conf.Code = ""
+	m.conf.Mutate(func(cfg *corplink.Config) {
+		cfg.Code = ""
+	})
 	_ = m.conf.Save()
 	return err
 }

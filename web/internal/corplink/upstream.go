@@ -200,7 +200,7 @@ func socks5Connect(ctx context.Context, proxyHost, user, pass, addr string) (net
 	}
 	applyKeepAlive(conn)
 	applyDeadline(conn, ctx, 15*time.Second)
-	if err := socks5Greet(conn, user); err != nil {
+	if err := socks5Greet(conn, user, pass); err != nil {
 		_ = conn.Close()
 		return nil, err
 	}
@@ -230,13 +230,13 @@ func socks5Connect(ctx context.Context, proxyHost, user, pass, addr string) (net
 	return conn, nil
 }
 
-func socks5Greet(conn net.Conn, user string) error {
+func socks5Greet(conn net.Conn, user, pass string) error {
 	if user == "" {
 		if _, err := conn.Write([]byte{socks5Version, 0x01, 0x00}); err != nil {
 			return err
 		}
 	} else {
-		if _, err := conn.Write([]byte{socks5Version, 0x01, 0x02}); err != nil {
+		if _, err := conn.Write([]byte{socks5Version, 0x02, 0x00, 0x02}); err != nil {
 			return err
 		}
 	}
@@ -249,12 +249,33 @@ func socks5Greet(conn net.Conn, user string) error {
 	}
 	switch resp[1] {
 	case 0x00:
+		return nil
 	case 0x02:
-		return fmt.Errorf("socks5: server requires auth (not sent)")
+		if user == "" {
+			return fmt.Errorf("socks5: server requires auth (no credentials configured)")
+		}
+		if len(user) > 255 || len(pass) > 255 {
+			return fmt.Errorf("socks5: username/password exceeds 255 bytes")
+		}
+		authReq := make([]byte, 0, 3+len(user)+len(pass))
+		authReq = append(authReq, 0x01, byte(len(user)))
+		authReq = append(authReq, user...)
+		authReq = append(authReq, byte(len(pass)))
+		authReq = append(authReq, pass...)
+		if _, err := conn.Write(authReq); err != nil {
+			return err
+		}
+		authResp := make([]byte, 2)
+		if _, err := io.ReadFull(conn, authResp); err != nil {
+			return err
+		}
+		if authResp[1] != 0x00 {
+			return fmt.Errorf("socks5: username/password auth rejected (status 0x%02x)", authResp[1])
+		}
+		return nil
 	default:
 		return fmt.Errorf("socks5: no acceptable auth method (0x%02x)", resp[1])
 	}
-	return nil
 }
 
 func socks5Request(cmd byte, addr string) ([]byte, error) {

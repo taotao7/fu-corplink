@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -286,8 +287,17 @@ func TestBackgroundCompleterWarmsCache(t *testing.T) {
 	fmt.Fprintf(c1, "GET http://origin.test/assets/big-deadBEEF.js HTTP/1.1\r\nHost: origin.test\r\n\r\n")
 	buf := make([]byte, 4096)
 	_ = c1.SetReadDeadline(time.Now().Add(2 * time.Second))
-	_, _ = c1.Read(buf) // header+prefix arrives, then the body stalls
-	c1.Close()          // give up like a browser canceling the request
+	var seen string
+	for !strings.Contains(seen, "01234") {
+		n, rerr := c1.Read(buf)
+		if n > 0 {
+			seen += string(buf[:n])
+		}
+		if rerr != nil {
+			break
+		}
+	}
+	c1.Close() // give up like a browser canceling the request
 
 	// the background completer must fill the full cache within a short while
 	key := "origin.test/assets/big-deadBEEF.js"

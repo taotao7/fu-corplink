@@ -189,28 +189,29 @@ func (m *Manager) SetLoggedIn() {
 
 // Status returns the current status snapshot.
 func (m *Manager) Status() Status {
+	snap := m.conf.Snapshot()
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	proxyListen := m.conf.SocksListen
+	proxyListen := snap.SocksListen
 	if m.proxy != nil && m.proxy.Addr() != "" {
 		proxyListen = m.proxy.Addr()
 	}
 	// ServerID reflects the user's current selection so the UI can highlight it:
 	// the live node once connected, otherwise the pinned config value.
-	serverID := m.conf.VPNServerID
+	serverID := snap.VPNServerID
 	if m.state == StateConnected && m.curID != 0 {
 		serverID = m.curID
 	}
 	return Status{
 		State:         m.state,
-		NeedCompany:   m.conf.Server == "",
-		CompanyName:   m.conf.CompanyName,
-		Username:      m.conf.Username,
+		NeedCompany:   snap.Server == "",
+		CompanyName:   snap.CompanyName,
+		Username:      snap.Username,
 		ServerID:      serverID,
 		ServerName:    m.curName,
 		Connected:     m.state == StateConnected,
 		ProxyListen:   proxyListen,
-		AdminRequired: m.conf.AdminAuthEnabled,
+		AdminRequired: snap.AdminAuthEnabled,
 		Error:         m.lastErr,
 	}
 }
@@ -228,10 +229,14 @@ func (m *Manager) Servers(ctx context.Context, probe bool) ([]Server, error) {
 		vpns = m.client.ProbeLatencies(ctx, vpns)
 	}
 	out := make([]Server, 0, len(vpns))
-	m.mu.Lock()
-	pinned := m.conf.VPNServerID
-	m.mu.Unlock()
+	snap := m.conf.Snapshot()
+	pinned := snap.VPNServerID
+	pinnedName := snap.VPNServerName
 	for _, v := range vpns {
+		sel := v.ID == pinned
+		if pinnedName != "" && (v.EnName == pinnedName || v.Name == pinnedName) {
+			sel = true
+		}
 		out = append(out, Server{
 			ID:           v.ID,
 			Name:         v.Name,
@@ -239,7 +244,7 @@ func (m *Manager) Servers(ctx context.Context, probe bool) ([]Server, error) {
 			IP:           v.IP,
 			LatencyMS:    v.LatencyMS,
 			ProtocolMode: v.ProtocolMode,
-			Selected:     v.ID == pinned,
+			Selected:     sel,
 		})
 	}
 	sort.SliceStable(out, func(i, j int) bool {
@@ -275,13 +280,14 @@ func (m *Manager) setState(s ConnState, errMsg string) {
 
 // Traffic returns the latest traffic sample.
 func (m *Manager) Traffic() TrafficSample {
+	socksListen := m.conf.Snapshot().SocksListen
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	sample := TrafficSample{
 		Connected:   m.state == StateConnected,
 		TxBps:       m.txBps,
 		RxBps:       m.rxBps,
-		ProxyListen: m.conf.SocksListen,
+		ProxyListen: socksListen,
 	}
 	if m.proxy != nil && m.proxy.Addr() != "" {
 		sample.ProxyListen = m.proxy.Addr()
