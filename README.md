@@ -20,6 +20,7 @@
 - [HTTP API](#http-api)
 - [端口](#端口)
 - [与系统级-tun-vpn-共存](#与系统级-tun-vpn-共存stash--clash--surge-等)
+- [Mihomo / Bowel 集成指南](#mihomo--bowel-集成指南)
 - [协议要点](#协议要点)
 - [安全提示](#安全提示)
 - [已知限制](#已知限制)
@@ -32,7 +33,8 @@
 - **Web 控制台** — 内嵌单页应用（SPA），涵盖 admin 鉴权、企业代号设置、登录、节点列表、连接状态、实时流量、设置、退出。
 - **完整登录流程** — 企业代号解析、密码 / LDAP 登录、邮箱验证码登录、飞连返回的 SSO / TPS（Lark / OIDC）登录项，以及标准 TOTP 二次验证。
 - **零特权用户态 VPN** — 基于 `wireguard-go` + gVisor netstack，不需要 root、不创建 TUN 设备、不改系统路由表，天然适合容器运行。
-- **混合代理端口** — 同一监听地址上自动识别 SOCKS5 / HTTP CONNECT / 普通 HTTP forward，可选代理用户名密码鉴权。
+- **常驻混合代理与多节点路由** — 进程启动即监听单一 HTTP/SOCKS5 混合端口（无需先在页面点连接，已登录时首个请求自动按需建连），可选代理鉴权；支持通过用户名 `corplink-node-<id>` 按节点直连不同飞连网关。
+- **Mihomo / Bowel 节点订阅** — 提供 `GET /api/sub` 标准 YAML proxy-provider 端点（支持 `?host=`、`?port=`、`?token=` 与本地文件导出 `sub_export_path`），可将全部飞连节点接入 Mihomo / Bowel 统一分流。
 - **智能节点选择** — 拉取节点、并发探测延迟、搜索、手动固定；未固定时按 `default`（首个可达）或 `latency`（最低延迟）策略自动选择。
 - **路由与协议控制** — `full` / `split` 路由模式，自动裁剪 peer IP 避免路由环；WireGuard 传输协议可自动 / 强制 UDP / 强制 TCP。
 - **隧道自愈** — 后台持续监控握手时效与真实数据面，用 **make-before-break** 无缝换隧道，抵抗飞连网关的"心跳完整性"数据面切断。
@@ -82,8 +84,8 @@
 | 层 | 包 | 关键文件 | 职责 |
 | --- | --- | --- | --- |
 | **入口** | `cmd/corplink-web` | `main.go` | 解析 `--listen` 和 config 路径、加载配置、装配三层、起 HTTP、优雅关停 |
-| **控制面** | `internal/server` | `server.go` `handlers.go` `admin.go` `spa.go` | REST 路由、admin 中间件、SPA fallback；不含业务逻辑，纯转交 |
-| **编排层** | `internal/vpnmgr` | `manager.go` `connect.go` `admin.go` `config_ops.go` | 连接状态机、流量采样、隧道健康监控与自愈、admin 会话与限流 |
+| **控制面** | `internal/server` | `server.go` `handlers.go` `sub.go` `admin.go` `spa.go` | REST 路由、`/api/sub` 订阅端点、admin 中间件、SPA fallback；不含业务逻辑，纯转交 |
+| **编排层** | `internal/vpnmgr` | `manager.go` `connect.go` `node_pool.go` `sub.go` `admin.go` `config_ops.go` | 连接状态机、流量采样、隧道健康监控与自愈、按节点二级隧道池、订阅渲染/导出、admin 会话与限流 |
 | **协议 + 数据面** | `internal/corplink` | `client.go` `connect.go` `netstack.go` `proxy*.go` `crypto.go` `totp.go` `cookiejar.go` `upstream.go` | 飞连 API、登录/加密/TOTP、WgConf 组装与路由裁剪、用户态 WireGuard、混合代理、上游代理路由 |
 | **前端** | `ui/` | `App.tsx` `api.ts` `components/*` | 状态机驱动的控制台 UI；构建产物 embed 进 `internal/server/dist` |
 
@@ -263,6 +265,22 @@ curl --proxy http://127.0.0.1:8989 http://example.com
 
 局域网内其它设备使用代理时，把 `127.0.0.1` 换成运行 fu-corplink 的机器 IP，并确保端口对该网络可达。
 
+### 常驻监听与按节点路由（`corplink-node-<id>`）
+
+- **常驻监听**：混合代理在进程启动后即监听 `socks_listen`（默认 `0.0.0.0:8989`），不会在断开或未手动点连接时关闭端口。处于已登录状态时，首个代理请求会自动按需建立主隧道，避免 Mihomo / Bowel 启动测活收到 `connection refused`。
+- **按节点用户名路由**：同一端口支持通过 SOCKS5 或 HTTP Basic `Proxy-Authorization` 用户名将单条连接定向到指定飞连节点 ID：
+  - 未启用 `proxy_auth_enabled`：用户名填 `corplink-node-<id>`，密码填任意非空值（如 `corplink`）。
+  - 已启用 `proxy_auth_enabled`：用户名填 `<proxy_username>+corplink-node-<id>`，密码填 `proxy_password`。
+  - 省略节点前缀（或普通用户名）走默认主隧道；指定 ID 命中当前主节点时复用主隧道热路径，其余节点走按需建立、空闲自动回收的二级隧道池。
+
+```bash
+# 指定路由到节点 123（未开启 proxy_auth_enabled）
+curl --socks5-hostname corplink-node-123:corplink@127.0.0.1:8989 http://internal.example.com
+
+# HTTP CONNECT 同样支持 Basic 用户名按节点路由
+curl --proxy http://corplink-node-123:corplink@127.0.0.1:8989 https://internal.example.com
+```
+
 ---
 
 ## 配置参考
@@ -290,9 +308,11 @@ curl --proxy http://127.0.0.1:8989 http://example.com
 | `proxy_username` / `proxy_password` | 空 | SOCKS5 凭据 / HTTP `Proxy-Authorization` Basic |
 | `admin_auth_enabled` | `false` | 是否启用 Web 控制台鉴权 |
 | `admin_username` / `admin_password` | 空 | Web 控制台 admin 凭据 |
+| `sub_token` | 空 | `/api/sub` 订阅令牌；开启 `admin_auth_enabled` 后，Mihomo / Bowel 可凭 `?token=<sub_token>` 免 cookie 拉取订阅 |
+| `sub_export_path` | 空 | 可选本地 YAML 导出路径；配置后自动原子写入 Mihomo / Clash proxy-provider 文件（启用代理鉴权时权限为 `0600`） |
 | `device_id`、`public_key`、`private_key` | 自动生成 | 飞连设备身份 + WireGuard keypair |
 
-`socks_listen`、节点选择策略、路由模式、WireGuard 协议、上游代理也可在 Web 控制台的"设置"里改；代理监听地址在下次连接时生效。
+`socks_listen`、节点选择策略、路由模式、WireGuard 协议、上游代理、`sub_token` 均可在 Web 控制台的“设置”里修改；修改 `socks_listen` 会立即重新绑定常驻代理监听，路由/协议/上游代理改动在下次连接时生效。
 
 > **改配置请走控制台或 `POST /api/config`，不要直接编辑 `config.json`。** 配置文件只在启动时读一次，运行时权威是进程内存；`route_mode`、`force_protocol` 等是连接时读取的，而断开/重连/上报都会触发一次内存→磁盘的 `Save()`。进程运行期间直接改文件，会被内存里的旧值覆盖回去（下次 `Save()` 就盖没了），表现为改了不生效、过一会儿又变回去。正确做法：用控制台"设置"或 `POST /api/config` 改（同时更新内存和磁盘），改完断开重连让需要重建隧道的项（如 `route_mode`）生效。直接编辑文件仅在**停机状态**下可靠。
 
@@ -314,6 +334,7 @@ curl --proxy http://127.0.0.1:8989 http://example.com
 | `POST /api/connect`、`/api/disconnect` | 建立 / 断开 VPN |
 | `GET  /api/traffic` | 连接后的速率和累计流量 |
 | `GET/POST /api/config` | 读取 / 更新可编辑配置 |
+| `GET  /api/sub` | 输出 Mihomo / Bowel 兼容的 YAML proxy-provider（`?host=`、`?port=`、`?token=`）；未开 admin 鉴权时直接开放，开启后支持 admin cookie 或 `?token=<sub_token>` |
 | `POST /api/logout` | 退出登录 |
 | `/api/admin/auth`、`/api/admin/login`、`/api/admin/logout` | Web 控制台鉴权（不过 requireAdmin 网关） |
 
@@ -390,6 +411,41 @@ curl --proxy http://127.0.0.1:8989 http://<某内网服务>/ -m 10 -o /dev/null 
 返回业务状态码（如 `200` / `302`）即为打通。若返回 `502`，查看服务日志里的 `dial ... failed`；若日志出现 `transport conn ... 7890: connection refused`，说明上游代理端口没通（回到第一步检查 Allow LAN / 端口号）。
 
 设置后 fu-corplink 的 API 调用、节点探测、WireGuard 隧道都从该代理出去，与 TUN VPN 互不抢占。`upstream_proxy` 留空则恢复直连（默认，适合没开代理软件的环境）。
+
+---
+
+## Mihomo / Bowel 集成指南
+
+`fu-corplink` 提供 `GET /api/sub` 订阅端点，可直接作为 Mihomo / Clash / Bowel 的 HTTP `proxy-provider` 使用：
+
+- 返回标准 `proxies:` YAML：首项为 `飞连 · 自动优选`（走主隧道），其余每项对应一个飞连节点，使用 `type: socks5`、`udp: false` 与 `corplink-node-<id>` 用户名路由到对应节点（并自动改写可能触发 Bowel 过滤规则的关键词）。
+- 查询参数：
+  - `host`：覆盖写入 YAML 的代理主机地址（默认 `127.0.0.1`）
+  - `port`：覆盖代理端口（默认取 `socks_listen` 端口，即 `8989`）
+  - `token`：当 `admin_auth_enabled` 为 `true` 时，与配置项 `sub_token` 匹配即可无需登录 cookie 拉取订阅
+- 若更偏好本地文件 Provider，可在 `config.json` 中配置 `sub_export_path`，服务会在启动、节点列表更新及默认 `/api/sub` 请求时原子写入最新 YAML。
+
+### Bowel 推荐接入步骤
+
+1. **配置 fu-corplink 参数**（控制台「设置」或 `POST /api/config`）：
+   - `route_mode` 设为 `full`（避免 `split` 下内网网段缺少路由而 `no route to host`）
+   - `upstream_proxy` 指向 Bowel 混合代理端口（默认 `7899`）：Docker / OrbStack 运行填 `http://host.docker.internal:7899`，本机源码直跑填 `http://127.0.0.1:7899`
+   - `force_protocol` 设为 `tcp`（HTTP 上游代理不支持 UDP）
+2. **配置 Bowel「开发者网络」（`devNetExtra`）**：
+   - 将 `"feilian.cn"` 加入 `devNetExtra`（如 `devNetExtra: ["feilian.cn"]`），让国内飞连控制面 API 直连绕过代理；
+   - **不要**将海外飞连 VPN 网关地址（如 `<gateway-ip>`）放入 `devNetExtra`，让其继续通过 `upstream_proxy` 走 Bowel 的正常海外出站线路。
+3. **添加飞连 Provider**：
+   - 在 Bowel 中新增名为 `corplink` 的 HTTP Provider，订阅地址填：
+     ```text
+     http://127.0.0.1:6151/api/sub
+     ```
+   - 如开启了 `admin_auth_enabled`，附加 `?token=<sub_token>`；跨机部署时附加 `?host=<宿主机IP>&port=8989`（控制台「设置」内支持一键复制当前订阅链接）。
+4. **创建独立路由组「飞连内网」并隔离其它分组防环路**：
+   - 新建路由组「飞连内网」，仅绑定飞连 Provider（`providers: ["corplink"]`），将企业内网域名/网段规则（如 `internal.example.com`）指向该组，并将该组排序放在 `direct` 分组**之上**；
+   - 在其余所有常规路由组（如 `default` / `media` / `dev` / `ai`）中设置 `exceptProviders: ["corplink"]`，防止 fu-corplink 经 `upstream_proxy` 送回 Bowel 的出站流量再次落入飞连节点形成路由环路。
+5. **修改测活地址并保持内网域名走 Fake-IP**：
+   - 将「飞连内网」路由组的连通性测速 URL 从默认的 `gstatic.com` 改为飞连隧道内可达的内网 URL（如 `http://internal.example.com/health`），避免外网测速站点在纯内网节点下全部超时；
+   - **不要**将企业内网域名加入 `fakeIpFilter`——保留 Fake-IP 可让 Bowel 把原始域名交给 fu-corplink SOCKS5 并在隧道内通过企业私有 DNS 解析，避免宿主机本地 DNS 查不到内网域名。
 
 ---
 

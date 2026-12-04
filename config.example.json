@@ -20,7 +20,11 @@
   "proxy_username": "",
   "proxy_password": "",
 
-  "_comment2": "与系统级 TUN VPN（Stash/Clash 等）共存时，把 fu-corplink 的出站流量走它的混合代理端口，并把 force_protocol 设为 tcp（UDP 无法走 HTTP 代理）。例如 Docker 里指向宿主机的 Stash：http://host.docker.internal:7890；源码直跑用 http://127.0.0.1:7890",
+  "_comment2": "与系统级 TUN VPN（Stash/Clash/Bowel 等）共存时，把 fu-corplink 的出站流量走它的混合代理端口，并把 force_protocol 设为 tcp（UDP 无法走 HTTP 代理）。例如 Docker 里指向宿主机的 Stash/Clash：http://host.docker.internal:7890（Bowel 默认 7899）；源码直跑用 http://127.0.0.1:7890",
   "upstream_proxy": "",
-  "force_protocol": ""
+  "force_protocol": "",
+
+  "_comment3": "Mihomo / Bowel 节点订阅：开启 admin_auth_enabled 时可通过 GET /api/sub?token=<sub_token> 免 cookie 拉取；设置 sub_export_path 可同步原子导出本地 YAML 文件",
+  "sub_token": "",
+  "sub_export_path": ""
 }
