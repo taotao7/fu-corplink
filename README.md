@@ -275,8 +275,15 @@ curl --proxy http://127.0.0.1:8989 http://example.com
 | `username` | 空 | 最近一次登录用户名 |
 | `socks_listen` | `0.0.0.0:8989` | 混合代理监听地址 |
 | `vpn_server_id` | `0` | 固定节点 ID；`0` = 不固定 |
-| `vpn_select_strategy` | `default` | `default` 首个探测可达节点；`latency` 最低延迟节点 |
-| `route_mode` | `full` | `full` 用服务端全局路由；`split` 用服务端分流路由。**访问不在服务端分流表里的内网服务（表现为大资源加载失败、日志报 `no route to host`、根页面偶发 200 是命中内存缓存）请用 `full`。** |
+| `vpn_server_name` | 空 | 按节点名称（`en_name` / `name`）固定节点 |
+| `vpn_select_strategy` | `default` | `default` 并发探测按顺序取首个可达节点；`latency` 最低延迟节点 |
+| `route_mode` | `full` | `full` 用服务端全局路由；`split` 用服务端分流路由（可配合下方附加网段/域名补充路由） |
+| `vpn_additional_domains` | `[]` | 附加走隧道的域名列表；宿主机无法解析的内网域名会在隧道建立后自动经隧道内 DNS 解析并追加 `/32` 路由 |
+| `vpn_additional_routes` | `[]` | 附加走隧道的 CIDR 列表（如 `["10.0.0.0/8", "172.16.0.0/12"]`） |
+| `vpn_allowed_routes` | `null` | 可选严格路由白名单（求交集；留空/null 表示不限制，隧道 DNS 自动保留） |
+| `vpn_disallowed_routes` | `[]` | 从隧道 `AllowedIPs` 中剔除的 CIDR 列表 |
+| `account_type` | `userid` | `feilian_v1` 登录账号类型（如 `userid` 或 `email`） |
+| `poll_tps_auth` | `false` | SSO/TPS 登录是否每 5s 自动轮询确认（单次校验即销毁票据的服务端请保持 `false`） |
 | `force_protocol` | 空 | 空 = 按节点 `protocol_mode` 自动；也可 `udp` / `tcp` |
 | `upstream_proxy` | 空 | 把 fu-corplink 全部出站走上游 HTTP/SOCKS5 代理，与系统级 TUN VPN 共存（见下） |
 | `proxy_auth_enabled` | `false` | 是否要求代理鉴权 |
@@ -388,10 +395,10 @@ curl --proxy http://127.0.0.1:8989 http://<某内网服务>/ -m 10 -o /dev/null 
 
 ## 协议要点
 
-- **鉴权** —— 没有 HMAC 签名。靠 cookie jar 会话 + 从 `csrf-token` cookie 复制到同名 header（双提交）+ 固定 `User-Agent`。
-- **密码** —— `feilian` 平台发 `sha256(password)`；`feilian_v1` 发 AES-256-CBC 加密（key=`hex(md5("9007199254740991"))`，iv=`hex(sha1(key))[:16]`，PKCS7，结果 hex）。
-- **2FA** —— 标准 TOTP（HMAC-SHA1，6 位，30s），密钥来自登录后 `/api/v2/p/otp` 的 otpauth uri；用服务器 `Date` 头校正时钟偏移。
-- **连接** —— `/vpn/conn` 用我方公钥 + OTP 换 wg 握手信息；`route_mode=full` 用 `vpn_route_full`，`split` 用 `vpn_route_split`；自动把对端 endpoint IP 从 AllowedIPs 里裁掉避免路由环。
+- **鉴权与请求签名** —— 同步 `PinkD/corplink-rs` v0.5.6+ 协议：基于 `CompanyName|DeviceID` 派生 HKDF-SHA256 密钥，对 `/api/vpn/list`（bitmask 510）与 `/vpn/conn`（bitmask 542）生成 `sign: v1;<base64(protobuf)>` HMAC-SHA256 请求签名，并在 `/vpn/conn` 携带节点下发的 `jwt-token` 头，配合原始字节保真 Cookie Jar 与 `csrf-token` 双提交头。
+- **密码** —— `feilian` 平台发 `sha256(password)`；`feilian_v1` 发 AES-256-CBC 加密（支持自定义 `account_type` 如 `userid` / `email`）。
+- **2FA** —— 标准 TOTP（HMAC-SHA1，6 位，30s），密钥来自登录响应或 `/api/v2/p/otp` 的 otpauth uri；用服务器 `Date` 头校正时钟偏移。
+- **连接与路由** —— 并发探测节点延迟并按顺序或延迟选优；支持 `route_mode`（`full` / `split`）、`vpn_additional_routes`、`vpn_additional_domains`（含内网域名隧道内二阶段 DNS 解析）、`vpn_allowed_routes`、`vpn_disallowed_routes`，并自动跳过无隧道地址时的 IPv6 路由、自动裁剪对端 endpoint IP 避免路由环。
 - **数据面** —— wireguard-go 的 gVisor netstack 模式，零特权；通过 wg-go UAPI 配置（`private_key`/`public_key`/`endpoint`/`allowed_ip`/`persistent_keepalive_interval=10`）。
 
 ---
@@ -433,5 +440,3 @@ cd web && go build ./... && go test ./... && go vet ./...
 ## License
 
 [MIT](LICENSE)
-</content>
-</invoke>

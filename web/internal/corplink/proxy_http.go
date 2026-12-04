@@ -197,7 +197,7 @@ func (p *MixedProxy) handleForward(client net.Conn, br *bufio.Reader, req *http.
 	}
 	port := req.URL.Port()
 	if port == "" {
-		port = "80"
+		_, port = splitHostPortDefault(host, "80")
 	}
 
 	// Buffer the request body so the request can be replayed on a fresh

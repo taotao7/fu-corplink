@@ -50,9 +50,10 @@ func (s *Server) handleLoginPassword(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	body, err := decodeBody[struct {
-		Username string `json:"username"`
-		Password string `json:"password"`
-		Platform string `json:"platform"`
+		Username    string `json:"username"`
+		Password    string `json:"password"`
+		Platform    string `json:"platform"`
+		AccountType string `json:"account_type"`
 	}](r)
 	if err != nil || body.Username == "" {
 		writeErr(w, http.StatusBadRequest, "username and password required")
@@ -60,7 +61,7 @@ func (s *Server) handleLoginPassword(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := s.ctx(r)
 	defer cancel()
-	if err := s.mgr.Client().LoginWithPassword(ctx, body.Username, body.Password, body.Platform); err != nil {
+	if err := s.mgr.Client().LoginWithPassword(ctx, body.Username, body.Password, body.Platform, body.AccountType); err != nil {
 		writeErr(w, http.StatusUnauthorized, err.Error())
 		return
 	}
@@ -114,16 +115,31 @@ func (s *Server) handleEmailVerify(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleTpsCheck(w http.ResponseWriter, r *http.Request) {
 	token := r.URL.Query().Get("token")
+	alias := r.URL.Query().Get("alias")
+	if token == "" && r.Method == http.MethodPost {
+		if body, err := decodeBody[struct {
+			Token string `json:"token"`
+			Alias string `json:"alias"`
+		}](r); err == nil {
+			token = body.Token
+			if alias == "" {
+				alias = body.Alias
+			}
+		}
+	}
 	if token == "" {
 		writeErr(w, http.StatusBadRequest, "token required")
 		return
 	}
 	ctx, cancel := s.ctx(r)
 	defer cancel()
-	url, err := s.mgr.Client().CheckTpsToken(ctx, token)
-	if err != nil {
-		// pending is not an error to the UI; report not-yet-confirmed
+	url, pending, err := s.mgr.Client().CheckTpsToken(ctx, token, alias)
+	if pending {
 		writeJSON(w, http.StatusOK, map[string]any{"ok": false, "pending": true})
+		return
+	}
+	if err != nil {
+		writeErr(w, http.StatusUnauthorized, err.Error())
 		return
 	}
 	s.mgr.SetLoggedIn()
@@ -205,7 +221,7 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if err := s.mgr.UpdateConfig(body); err != nil {
-			writeErr(w, http.StatusInternalServerError, err.Error())
+			writeErr(w, http.StatusBadRequest, err.Error())
 			return
 		}
 		writeOK(w)

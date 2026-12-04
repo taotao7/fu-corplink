@@ -20,11 +20,12 @@ import (
 // needs no elevated privileges. It exposes a Dialer/Resolver scoped to the
 // tunnel for the proxy to use, and tracks transferred byte counts.
 type NetstackDevice struct {
-	tun    *netstack.Net
-	dev    *device.Device
-	dns    []netip.Addr
-	has6   bool
-	closed atomic.Bool
+	tun     *netstack.Net
+	dev     *device.Device
+	peerHex string
+	dns     []netip.Addr
+	has6    bool
+	closed  atomic.Bool
 
 	rxBytes atomic.Int64
 	txBytes atomic.Int64
@@ -90,7 +91,7 @@ func StartNetstackWithProxy(conf *WgConf, proxy *UpstreamProxyConfig) (*Netstack
 		return nil, fmt.Errorf("bring up wireguard: %w", err)
 	}
 
-	uapi, err := buildUAPI(conf)
+	uapi, peerHex, err := buildUAPI(conf)
 	if err != nil {
 		dev.Close()
 		return nil, err
@@ -100,7 +101,25 @@ func StartNetstackWithProxy(conf *WgConf, proxy *UpstreamProxyConfig) (*Netstack
 		return nil, fmt.Errorf("configure wireguard: %w", err)
 	}
 
-	return &NetstackDevice{tun: tnet, dev: dev, dns: dnsAddrs, has6: hasIPv6(localAddrs)}, nil
+	return &NetstackDevice{tun: tnet, dev: dev, peerHex: peerHex, dns: dnsAddrs, has6: hasIPv6(localAddrs)}, nil
+}
+
+// AddAllowedIPs appends additional CIDR routes onto the live peer's AllowedIPs
+// (used after in-tunnel DNS resolves private vpn_additional_domains).
+func (n *NetstackDevice) AddAllowedIPs(cidrs []string) error {
+	if len(cidrs) == 0 || n.peerHex == "" {
+		return nil
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "public_key=%s\n", n.peerHex)
+	for _, ip := range cidrs {
+		if strings.Contains(ip, "/") {
+			fmt.Fprintf(&b, "allowed_ip=%s\n", ip)
+		} else {
+			fmt.Fprintf(&b, "allowed_ip=%s/32\n", ip)
+		}
+	}
+	return n.dev.IpcSet(b.String())
 }
 
 func newWireGuardBind(protocol int, proxy *UpstreamProxyConfig) (conn.Bind, error) {
@@ -132,18 +151,18 @@ func proxyDialer(proxy *UpstreamProxyConfig) func(context.Context, string, strin
 
 // buildUAPI renders the wg-go IPC configuration string from a WgConf, following
 // the cross-platform configuration protocol.
-func buildUAPI(conf *WgConf) (string, error) {
+func buildUAPI(conf *WgConf) (string, string, error) {
 	priv, err := b64DecodeToHex(conf.PrivateKey)
 	if err != nil {
-		return "", fmt.Errorf("decode private key: %w", err)
+		return "", "", fmt.Errorf("decode private key: %w", err)
 	}
 	peer, err := b64DecodeToHex(conf.PeerKey)
 	if err != nil {
-		return "", fmt.Errorf("decode peer key: %w", err)
+		return "", "", fmt.Errorf("decode peer key: %w", err)
 	}
 	endpoint, err := resolveEndpoint(conf.PeerAddress)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 
 	var b strings.Builder
@@ -160,7 +179,7 @@ func buildUAPI(conf *WgConf) (string, error) {
 			fmt.Fprintf(&b, "allowed_ip=%s/32\n", ip)
 		}
 	}
-	return b.String(), nil
+	return b.String(), peer, nil
 }
 
 // resolveEndpoint resolves a host:port endpoint to an ip:port, since the wg-go

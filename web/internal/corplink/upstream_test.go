@@ -271,3 +271,112 @@ func TestDisabledProxyDialsDirect(t *testing.T) {
 		t.Fatal("nil proxy should yield nil ProxyURL")
 	}
 }
+
+// TestSOCKS5ConnectWithAuth verifies RFC 1929 username/password subnegotiation
+// for authenticated SOCKS5 upstream proxies.
+func TestSOCKS5ConnectWithAuth(t *testing.T) {
+	target, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer target.Close()
+	go func() {
+		for {
+			c, err := target.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				_, _ = io.Copy(c, c)
+			}(c)
+		}
+	}()
+
+	proxyLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer proxyLn.Close()
+	go func() {
+		for {
+			c, err := proxyLn.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				_ = c.SetDeadline(time.Now().Add(5 * time.Second))
+				hdr := make([]byte, 2)
+				if _, err := io.ReadFull(c, hdr); err != nil {
+					return
+				}
+				methods := make([]byte, hdr[1])
+				if _, err := io.ReadFull(c, methods); err != nil {
+					return
+				}
+				_, _ = c.Write([]byte{0x05, 0x02}) // require RFC 1929 auth
+				verUlen := make([]byte, 2)
+				if _, err := io.ReadFull(c, verUlen); err != nil || verUlen[0] != 0x01 {
+					return
+				}
+				u := make([]byte, verUlen[1])
+				if _, err := io.ReadFull(c, u); err != nil {
+					return
+				}
+				plen := make([]byte, 1)
+				if _, err := io.ReadFull(c, plen); err != nil {
+					return
+				}
+				pw := make([]byte, plen[0])
+				if _, err := io.ReadFull(c, pw); err != nil {
+					return
+				}
+				if string(u) != "alice" || string(pw) != "s3cret" {
+					_, _ = c.Write([]byte{0x01, 0x01})
+					return
+				}
+				_, _ = c.Write([]byte{0x01, 0x00})
+				req := make([]byte, 4)
+				if _, err := io.ReadFull(c, req); err != nil {
+					return
+				}
+				if _, _, err := socks5ReadAddr(c, req[3]); err != nil {
+					return
+				}
+				up, err := net.Dial("tcp", target.Addr().String())
+				if err != nil {
+					return
+				}
+				defer up.Close()
+				_, _ = c.Write([]byte{0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
+				_ = c.SetDeadline(time.Time{})
+				var wg sync.WaitGroup
+				wg.Add(2)
+				go func() { defer wg.Done(); _, _ = io.Copy(up, c) }()
+				go func() { defer wg.Done(); _, _ = io.Copy(c, up) }()
+				wg.Wait()
+			}(c)
+		}
+	}()
+
+	cfg, err := ParseUpstreamProxy("socks5://alice:s3cret@" + proxyLn.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	conn, err := cfg.DialContext(ctx, "tcp", target.Addr().String())
+	if err != nil {
+		t.Fatalf("DialContext with SOCKS5 auth: %v", err)
+	}
+	defer conn.Close()
+	const msg = "auth-ok"
+	if _, err := conn.Write([]byte(msg)); err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, len(msg))
+	if _, err := io.ReadFull(conn, buf); err != nil || string(buf) != msg {
+		t.Fatalf("echo mismatch: %q, err=%v", buf, err)
+	}
+}

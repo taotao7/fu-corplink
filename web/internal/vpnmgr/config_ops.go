@@ -3,6 +3,7 @@ package vpnmgr
 import (
 	"context"
 	"fmt"
+	"net/netip"
 	"strings"
 
 	"corplink-web/internal/corplink"
@@ -27,10 +28,10 @@ func (m *Manager) SetCompany(ctx context.Context, code string) (*CompanyInfo, er
 	if server == "" {
 		return nil, fmt.Errorf("company %q has no server domain", code)
 	}
-	m.mu.Lock()
-	m.conf.CompanyName = code
+	m.conf.Mutate(func(cfg *corplink.Config) {
+		cfg.CompanyName = code
+	})
 	m.client.SetServer(server)
-	m.mu.Unlock()
 	if err := m.conf.Save(); err != nil {
 		return nil, err
 	}
@@ -44,83 +45,183 @@ func (m *Manager) SetCompany(ctx context.Context, code string) (*CompanyInfo, er
 
 // ConfigView is the operator-editable subset of config exposed to the UI.
 type ConfigView struct {
-	SocksListen       string `json:"socks_listen"`
-	VPNServerID       int    `json:"vpn_server_id"`
-	VPNSelectStrategy string `json:"vpn_select_strategy"`
-	RouteMode         string `json:"route_mode"`
-	ForceProtocol     string `json:"force_protocol"`
-	UpstreamProxy     string `json:"upstream_proxy"`
-	CompanyName       string `json:"company_name"`
-	Username          string `json:"username"`
+	SocksListen          string    `json:"socks_listen"`
+	VPNServerID          int       `json:"vpn_server_id"`
+	VPNServerName        string    `json:"vpn_server_name"`
+	VPNSelectStrategy    string    `json:"vpn_select_strategy"`
+	RouteMode            string    `json:"route_mode"`
+	VPNAdditionalRoutes  []string  `json:"vpn_additional_routes"`
+	VPNAdditionalDomains []string  `json:"vpn_additional_domains"`
+	VPNAllowedRoutes     *[]string `json:"vpn_allowed_routes"`
+	VPNDisallowedRoutes  []string  `json:"vpn_disallowed_routes"`
+	ForceProtocol        string    `json:"force_protocol"`
+	UpstreamProxy        string    `json:"upstream_proxy"`
+	AccountType          string    `json:"account_type"`
+	PollTPSAuth          bool      `json:"poll_tps_auth"`
+	CompanyName          string    `json:"company_name"`
+	Username             string    `json:"username"`
+}
+
+func nonNilStrings(in []string) []string {
+	if in == nil {
+		return []string{}
+	}
+	return in
 }
 
 // ConfigView returns the current editable config.
 func (m *Manager) ConfigView() ConfigView {
-	m.mu.Lock()
-	defer m.mu.Unlock()
+	snap := m.conf.Snapshot()
 	return ConfigView{
-		SocksListen:       m.conf.SocksListen,
-		VPNServerID:       m.conf.VPNServerID,
-		VPNSelectStrategy: m.conf.VPNSelectStrategy,
-		RouteMode:         m.conf.RouteModeOrDefault(),
-		ForceProtocol:     m.conf.ForceProtocol,
-		UpstreamProxy:     m.conf.UpstreamProxy,
-		CompanyName:       m.conf.CompanyName,
-		Username:          m.conf.Username,
+		SocksListen:          snap.SocksListen,
+		VPNServerID:          snap.VPNServerID,
+		VPNServerName:        snap.VPNServerName,
+		VPNSelectStrategy:    snap.VPNSelectStrategy,
+		RouteMode:            snap.RouteModeOrDefault(),
+		VPNAdditionalRoutes:  nonNilStrings(snap.VPNAdditionalRoutes),
+		VPNAdditionalDomains: nonNilStrings(snap.VPNAdditionalDomains),
+		VPNAllowedRoutes:     snap.VPNAllowedRoutes,
+		VPNDisallowedRoutes:  nonNilStrings(snap.VPNDisallowedRoutes),
+		ForceProtocol:        snap.ForceProtocol,
+		UpstreamProxy:        snap.UpstreamProxy,
+		AccountType:          snap.AccountTypeOrDefault(),
+		PollTPSAuth:          snap.PollTPSAuth,
+		CompanyName:          snap.CompanyName,
+		Username:             snap.Username,
 	}
 }
 
 // ConfigUpdate carries optional config fields to update (nil = leave unchanged).
 type ConfigUpdate struct {
-	SocksListen       *string `json:"socks_listen"`
-	VPNServerID       *int    `json:"vpn_server_id"`
-	VPNSelectStrategy *string `json:"vpn_select_strategy"`
-	RouteMode         *string `json:"route_mode"`
-	ForceProtocol     *string `json:"force_protocol"`
-	UpstreamProxy     *string `json:"upstream_proxy"`
+	SocksListen          *string   `json:"socks_listen"`
+	VPNServerID          *int      `json:"vpn_server_id"`
+	VPNServerName        *string   `json:"vpn_server_name"`
+	VPNSelectStrategy    *string   `json:"vpn_select_strategy"`
+	RouteMode            *string   `json:"route_mode"`
+	VPNAdditionalRoutes  *[]string `json:"vpn_additional_routes"`
+	VPNAdditionalDomains *[]string `json:"vpn_additional_domains"`
+	// ClearAllowedRoutes resets vpn_allowed_routes back to nil (allow all)
+	// when sent from the UI, while VPNAllowedRoutes = &[]string{} sets an
+	// explicit empty allowlist (allow none).
+	ClearAllowedRoutes  bool      `json:"clear_allowed_routes"`
+	VPNAllowedRoutes    *[]string `json:"vpn_allowed_routes"`
+	VPNDisallowedRoutes *[]string `json:"vpn_disallowed_routes"`
+	ForceProtocol       *string   `json:"force_protocol"`
+	UpstreamProxy       *string   `json:"upstream_proxy"`
+	AccountType         *string   `json:"account_type"`
+	PollTPSAuth         *bool     `json:"poll_tps_auth"`
 }
 
-// UpdateConfig applies a partial config update and persists it. Changes to the
-// proxy listen address and upstream proxy take effect on the next connect.
-func (m *Manager) UpdateConfig(u ConfigUpdate) error {
-	m.mu.Lock()
-	if u.SocksListen != nil && *u.SocksListen != "" {
-		m.conf.SocksListen = *u.SocksListen
-	}
-	if u.VPNServerID != nil {
-		m.conf.VPNServerID = *u.VPNServerID
-	}
-	if u.VPNSelectStrategy != nil {
-		switch *u.VPNSelectStrategy {
-		case corplink.StrategyDefault, corplink.StrategyLatency:
-			m.conf.VPNSelectStrategy = *u.VPNSelectStrategy
+func validateCIDRList(field string, list []string) ([]string, error) {
+	out := make([]string, 0, len(list))
+	for _, raw := range list {
+		s := strings.TrimSpace(raw)
+		if s == "" {
+			continue
 		}
-	}
-	if u.RouteMode != nil {
-		switch *u.RouteMode {
-		case corplink.RouteModeFull, corplink.RouteModeSplit:
-			m.conf.RouteMode = *u.RouteMode
+		p, err := netip.ParsePrefix(s)
+		if err != nil {
+			return nil, fmt.Errorf("invalid CIDR %q in %s: %w", s, field, err)
 		}
+		out = append(out, p.Masked().String())
 	}
-	if u.ForceProtocol != nil {
-		forceProtocol := strings.ToLower(strings.TrimSpace(*u.ForceProtocol))
-		switch forceProtocol {
-		case "", "udp", "tcp":
-			m.conf.ForceProtocol = forceProtocol
-		}
-	}
-	if u.UpstreamProxy != nil {
-		m.conf.UpstreamProxy = strings.TrimSpace(*u.UpstreamProxy)
-	}
-	m.mu.Unlock()
+	return out, nil
+}
 
-	// Re-parse and apply the upstream proxy to the live client so API calls
-	// route correctly even before the next connect. A malformed value is
-	// rejected here so the caller surfaces the error.
-	if u.UpstreamProxy != nil {
-		if err := m.client.SetUpstreamProxy(m.conf.UpstreamProxy); err != nil {
+func cleanDomainList(list []string) []string {
+	out := make([]string, 0, len(list))
+	for _, raw := range list {
+		s := strings.TrimSpace(raw)
+		if s != "" {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+// UpdateConfig validates and applies a partial config update and persists it.
+func (m *Manager) UpdateConfig(u ConfigUpdate) error {
+	var addRoutes []string
+	if u.VPNAdditionalRoutes != nil {
+		var err error
+		if addRoutes, err = validateCIDRList("vpn_additional_routes", *u.VPNAdditionalRoutes); err != nil {
 			return err
 		}
 	}
+	var allowRoutes *[]string
+	if !u.ClearAllowedRoutes && u.VPNAllowedRoutes != nil {
+		cleaned, err := validateCIDRList("vpn_allowed_routes", *u.VPNAllowedRoutes)
+		if err != nil {
+			return err
+		}
+		allowRoutes = &cleaned
+	}
+	var disallowRoutes []string
+	if u.VPNDisallowedRoutes != nil {
+		var err error
+		if disallowRoutes, err = validateCIDRList("vpn_disallowed_routes", *u.VPNDisallowedRoutes); err != nil {
+			return err
+		}
+	}
+	if u.UpstreamProxy != nil {
+		trimmed := strings.TrimSpace(*u.UpstreamProxy)
+		if err := m.client.SetUpstreamProxy(trimmed); err != nil {
+			return err
+		}
+	}
+
+	m.conf.Mutate(func(cfg *corplink.Config) {
+		if u.SocksListen != nil && strings.TrimSpace(*u.SocksListen) != "" {
+			cfg.SocksListen = strings.TrimSpace(*u.SocksListen)
+		}
+		if u.VPNServerID != nil {
+			cfg.VPNServerID = *u.VPNServerID
+		}
+		if u.VPNServerName != nil {
+			cfg.VPNServerName = strings.TrimSpace(*u.VPNServerName)
+		}
+		if u.VPNSelectStrategy != nil {
+			switch *u.VPNSelectStrategy {
+			case corplink.StrategyDefault, corplink.StrategyLatency:
+				cfg.VPNSelectStrategy = *u.VPNSelectStrategy
+			}
+		}
+		if u.RouteMode != nil {
+			switch *u.RouteMode {
+			case corplink.RouteModeFull, corplink.RouteModeSplit:
+				cfg.RouteMode = *u.RouteMode
+			}
+		}
+		if u.VPNAdditionalRoutes != nil {
+			cfg.VPNAdditionalRoutes = addRoutes
+		}
+		if u.VPNAdditionalDomains != nil {
+			cfg.VPNAdditionalDomains = cleanDomainList(*u.VPNAdditionalDomains)
+		}
+		if u.ClearAllowedRoutes {
+			cfg.VPNAllowedRoutes = nil
+		} else if u.VPNAllowedRoutes != nil {
+			cfg.VPNAllowedRoutes = allowRoutes
+		}
+		if u.VPNDisallowedRoutes != nil {
+			cfg.VPNDisallowedRoutes = disallowRoutes
+		}
+		if u.ForceProtocol != nil {
+			fp := strings.ToLower(strings.TrimSpace(*u.ForceProtocol))
+			switch fp {
+			case "", "udp", "tcp":
+				cfg.ForceProtocol = fp
+			}
+		}
+		if u.UpstreamProxy != nil {
+			cfg.UpstreamProxy = strings.TrimSpace(*u.UpstreamProxy)
+		}
+		if u.AccountType != nil {
+			cfg.AccountType = strings.TrimSpace(*u.AccountType)
+		}
+		if u.PollTPSAuth != nil {
+			cfg.PollTPSAuth = *u.PollTPSAuth
+		}
+	})
 	return m.conf.Save()
 }
