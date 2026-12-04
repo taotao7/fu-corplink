@@ -94,6 +94,10 @@ type Config struct {
 	AdminUsername    string `json:"admin_username,omitempty"`
 	AdminPassword    string `json:"admin_password,omitempty"`
 
+	// subscription export (Bowel / Mihomo / Clash provider)
+	SubToken      string `json:"sub_token,omitempty"`
+	SubExportPath string `json:"sub_export_path,omitempty"`
+
 	// misc
 	StrictMode bool `json:"strict_mode,omitempty"`
 
@@ -138,6 +142,8 @@ type ConfigSnapshot struct {
 	AdminAuthEnabled     bool
 	AdminUsername        string
 	AdminPassword        string
+	SubToken             string
+	SubExportPath        string
 	StrictMode           bool
 }
 
@@ -196,6 +202,8 @@ func (c *Config) Snapshot() ConfigSnapshot {
 		AdminAuthEnabled:     c.AdminAuthEnabled,
 		AdminUsername:        c.AdminUsername,
 		AdminPassword:        c.AdminPassword,
+		SubToken:             c.SubToken,
+		SubExportPath:        c.SubExportPath,
 		StrictMode:           c.StrictMode,
 	}
 }

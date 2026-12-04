@@ -53,6 +53,18 @@ func run(listen, configPath string) error {
 	if err != nil {
 		return err
 	}
+	if err := mgr.StartProxy(); err != nil {
+		log.Printf("WARNING: start always-on proxy failed: %v (will retry on connect)", err)
+	}
+	if conf.Snapshot().SubExportPath != "" {
+		go func() {
+			ectx, ecancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer ecancel()
+			if err := mgr.ExportSubscriptionFile(ectx); err != nil {
+				log.Printf("WARNING: initial subscription export failed: %v", err)
+			}
+		}()
+	}
 
 	srv, err := server.New(mgr)
 	if err != nil {

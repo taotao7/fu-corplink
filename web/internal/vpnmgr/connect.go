@@ -36,11 +36,94 @@ func (m *Manager) Connect(ctx context.Context, serverID int, otp string) error {
 	_ = m.conf.Save()
 
 	if err := m.connectReal(ctx, otp); err != nil {
-		m.setState(StateLoggedIn, err.Error())
-		m.teardown()
+		// Only revert to StateLoggedIn if buildTunnel didn't already downgrade
+		// us to StateLoggedOut.
+		m.mu.Lock()
+		if m.state != StateLoggedOut {
+			m.state = StateLoggedIn
+			m.lastErr = err.Error()
+		}
+		m.mu.Unlock()
+		m.teardownTunnels(ctx, false)
 		return err
 	}
 	return nil
+}
+
+func proxyAuthFromConfig(snap corplink.ConfigSnapshot) *corplink.ProxyAuth {
+	if snap.ProxyAuthEnabled && snap.ProxyUsername != "" {
+		return &corplink.ProxyAuth{Username: snap.ProxyUsername, Password: snap.ProxyPassword}
+	}
+	return nil
+}
+
+// StartProxy ensures the always-on mixed HTTP/SOCKS5 proxy listener is bound on
+// the configured socks_listen address (and rebinds it if socks_listen changed).
+// Calling StartProxy at startup and after login ensures Bowel / Mihomo never
+// encounters connection refused before a manual Connect in the Web UI.
+func (m *Manager) StartProxy() error {
+	_, err := m.ensureProxy()
+	return err
+}
+
+func (m *Manager) ensureProxy() (*corplink.MixedProxy, error) {
+	snap := m.conf.Snapshot()
+	listenAddr := strings.TrimSpace(snap.SocksListen)
+	if listenAddr == "" {
+		return nil, fmt.Errorf("socks_listen is empty")
+	}
+	auth := proxyAuthFromConfig(snap)
+
+	m.mu.Lock()
+	if m.proxy != nil && m.proxyListenAddr == listenAddr {
+		proxy := m.proxy
+		m.mu.Unlock()
+		proxy.SetAuth(auth)
+		return proxy, nil
+	}
+	m.mu.Unlock()
+
+	proxy := corplink.NewMixedProxyWithRouter(m, auth)
+	if err := proxy.ListenAndServe(listenAddr); err != nil {
+		proxy.Close()
+		return nil, err
+	}
+
+	var oldProxy *corplink.MixedProxy
+	m.mu.Lock()
+	if m.proxy != nil && m.proxyListenAddr == listenAddr {
+		// Another caller beat us to binding the exact same address.
+		existing := m.proxy
+		m.mu.Unlock()
+		proxy.Close()
+		existing.SetAuth(auth)
+		return existing, nil
+	}
+	oldProxy = m.proxy
+	m.proxy = proxy
+	m.proxyListenAddr = listenAddr
+	dev := m.device
+	m.mu.Unlock()
+
+	if dev != nil {
+		proxy.SetTunnel(dev, dev)
+	}
+	if oldProxy != nil {
+		oldProxy.Close()
+	}
+	log.Printf("mixed proxy listening on %s", proxy.Addr())
+	return proxy, nil
+}
+
+func (m *Manager) closeProxy() {
+	m.mu.Lock()
+	proxy := m.proxy
+	m.proxy = nil
+	m.proxyListenAddr = ""
+	m.mu.Unlock()
+	if proxy != nil {
+		proxy.Close()
+	}
 }
 
 func (m *Manager) connectReal(ctx context.Context, otp string) error {
@@ -60,15 +143,12 @@ func (m *Manager) connectReal(ctx context.Context, otp string) error {
 	pcancel()
 
 	snap := m.conf.Snapshot()
-	var auth *corplink.ProxyAuth
-	if snap.ProxyAuthEnabled && snap.ProxyUsername != "" {
-		auth = &corplink.ProxyAuth{Username: snap.ProxyUsername, Password: snap.ProxyPassword}
-	}
-	proxy := corplink.NewMixedProxy(device, auth)
-	if err := proxy.ListenAndServe(snap.SocksListen); err != nil {
+	proxy, err := m.ensureProxy()
+	if err != nil {
 		device.Close()
 		return err
 	}
+	proxy.SetTunnel(device, device)
 
 	// report the connection to the node (best-effort)
 	mode := routeModeReport(snap.RouteModeOrDefault())
@@ -79,7 +159,7 @@ func (m *Manager) connectReal(ctx context.Context, otp string) error {
 
 	m.mu.Lock()
 	m.device = device
-	m.proxy = proxy
+	m.connGen++
 	m.since = time.Now()
 	m.curID = node.ID
 	m.curName = node.EnName
@@ -91,6 +171,9 @@ func (m *Manager) connectReal(ctx context.Context, otp string) error {
 	m.cancelLoops = cancel
 	m.mu.Unlock()
 
+	// If an idle secondary tunnel for the same node existed in the pool, retire it.
+	m.evictIdleSecondary(node.ID)
+
 	go m.runSampler(loopCtx)
 	go m.runReporter(loopCtx)
 	go m.runHandshakeWatch(loopCtx)
@@ -99,39 +182,68 @@ func (m *Manager) connectReal(ctx context.Context, otp string) error {
 }
 
 // buildTunnel performs the handshake exchange and brings up a fresh userspace
-// WireGuard device for the selected node. It does not touch Manager state, so it
-// is safe to call both for the initial connect and for a background refresh.
+// WireGuard device for the primary selected node. It does not touch Manager
+// connection state, so it is safe to call both for the initial connect and for
+// a background refresh.
 func (m *Manager) buildTunnel(ctx context.Context, otp string) (*corplink.NetstackDevice, *corplink.WgConf, *corplink.VPNInfo, error) {
-	vpns, err := m.client.ListVPN(ctx)
-	if err != nil {
-		if corplink.IsLoggedOut(err) {
-			m.setState(StateLoggedOut, err.Error())
+	return m.buildTunnelForNode(ctx, 0, otp)
+}
+
+// buildTunnelForNode performs a serialized handshake exchange and brings up a
+// fresh userspace WireGuard device. When nodeID == 0 it selects the primary
+// node using the configured pinning/strategy (updating Client.vpnBase); when
+// nodeID > 0 it connects directly to that specific node without mutating
+// Client.vpnBase so primary ReportDevice calls stay scoped to the primary node.
+func (m *Manager) buildTunnelForNode(ctx context.Context, nodeID int, otp string) (*corplink.NetstackDevice, *corplink.WgConf, *corplink.VPNInfo, error) {
+	var (
+		node   *corplink.VPNInfo
+		wgConf *corplink.WgConf
+		err    error
+	)
+
+	if nodeID == 0 {
+		m.handshakeMu.Lock()
+		vpns, lerr := m.client.ListVPN(ctx)
+		if lerr != nil {
+			m.handshakeMu.Unlock()
+			return nil, nil, nil, m.classifyHandshakeErr(lerr, otp)
 		}
-		return nil, nil, nil, err
+		m.cacheMu.Lock()
+		m.vpnInfoCache = append([]corplink.VPNInfo(nil), vpns...)
+		m.vpnInfoAt = time.Now()
+		m.cacheMu.Unlock()
+
+		sel, serr := m.client.SelectVPN(ctx, vpns)
+		if serr != nil {
+			m.handshakeMu.Unlock()
+			return nil, nil, nil, m.classifyHandshakeErr(serr, otp)
+		}
+		// Don't pre-gate on 2FA. Most accounts either have no 2FA at all (an
+		// empty code connects fine) or have a TOTP secret we generate
+		// automatically. Try the handshake first; only prompt for a code if the
+		// server actually rejects it for an OTP-related reason.
+		info, ferr := m.client.FetchPeerInfo(ctx, otp)
+		m.handshakeMu.Unlock()
+		if ferr != nil {
+			return nil, nil, nil, m.classifyHandshakeErr(ferr, otp)
+		}
+		node = sel
+		wgConf, err = m.client.BuildWgConfContext(ctx, *node, info)
+	} else {
+		target, ferr := m.findVPNNode(ctx, nodeID)
+		if ferr != nil {
+			return nil, nil, nil, m.classifyHandshakeErr(ferr, otp)
+		}
+		m.handshakeMu.Lock()
+		info, perr := m.client.FetchPeerInfoForNode(ctx, target, otp)
+		m.handshakeMu.Unlock()
+		if perr != nil {
+			return nil, nil, nil, m.classifyHandshakeErr(perr, otp)
+		}
+		node = &target
+		wgConf, err = m.client.BuildWgConfContext(ctx, *node, info)
 	}
 
-	node, err := m.client.SelectVPN(ctx, vpns)
-	if err != nil {
-		return nil, nil, nil, err
-	}
-
-	// Don't pre-gate on 2FA. Most accounts either have no 2FA at all (an empty
-	// code connects fine) or have a TOTP secret we generate automatically. Try
-	// the handshake first; only prompt for a code if the server actually
-	// rejects it for an OTP-related reason.
-	info, err := m.client.FetchPeerInfo(ctx, otp)
-	if err != nil {
-		if corplink.IsLoggedOut(err) {
-			m.setState(StateLoggedOut, err.Error())
-			return nil, nil, nil, err
-		}
-		if otp == "" && !m.client.HasOTPSecret() && looksLikeOTPError(err) {
-			return nil, nil, nil, ErrNeedOTP
-		}
-		return nil, nil, nil, err
-	}
-
-	wgConf, err := m.client.BuildWgConfContext(ctx, *node, info)
 	if err != nil {
 		return nil, nil, nil, err
 	}
@@ -157,7 +269,8 @@ func (m *Manager) buildTunnel(ctx context.Context, otp string) (*corplink.Netsta
 	}
 
 	log.Printf(
-		"wireguard config: protocol=%d endpoint=%s address=%s ipv6=%t allowed_ips=%d dns=%q",
+		"wireguard config: node_id=%d protocol=%d endpoint=%s address=%s ipv6=%t allowed_ips=%d dns=%q",
+		node.ID,
 		wgConf.Protocol,
 		wgConf.PeerAddress,
 		wgConf.Address,
@@ -166,6 +279,51 @@ func (m *Manager) buildTunnel(ctx context.Context, otp string) (*corplink.Netsta
 		wgConf.DNS,
 	)
 	return device, wgConf, node, nil
+}
+
+func (m *Manager) classifyHandshakeErr(err error, otp string) error {
+	if corplink.IsLoggedOut(err) {
+		m.setState(StateLoggedOut, err.Error())
+		m.clearServerCache()
+		return err
+	}
+	if otp == "" && !m.client.HasOTPSecret() && looksLikeOTPError(err) {
+		return ErrNeedOTP
+	}
+	return err
+}
+
+const vpnInfoCacheTTL = 60 * time.Second
+
+func (m *Manager) findVPNNode(ctx context.Context, nodeID int) (corplink.VPNInfo, error) {
+	m.cacheMu.Lock()
+	if time.Since(m.vpnInfoAt) <= vpnInfoCacheTTL {
+		for _, v := range m.vpnInfoCache {
+			if v.ID == nodeID {
+				m.cacheMu.Unlock()
+				return v, nil
+			}
+		}
+	}
+	m.cacheMu.Unlock()
+
+	m.handshakeMu.Lock()
+	vpns, err := m.client.ListVPN(ctx)
+	m.handshakeMu.Unlock()
+	if err != nil {
+		return corplink.VPNInfo{}, err
+	}
+	m.cacheMu.Lock()
+	m.vpnInfoCache = append([]corplink.VPNInfo(nil), vpns...)
+	m.vpnInfoAt = time.Now()
+	m.cacheMu.Unlock()
+
+	for _, v := range vpns {
+		if v.ID == nodeID {
+			return v, nil
+		}
+	}
+	return corplink.VPNInfo{}, fmt.Errorf("vpn node %d not found", nodeID)
 }
 
 func resolveDomainsInTunnel(
@@ -282,11 +440,14 @@ func (m *Manager) resetTunnelStatsLocked() {
 	m.tunnelSince = time.Now()
 }
 
-// Disconnect tears down the tunnel and proxy, reporting the disconnect.
+// Disconnect tears down the primary tunnel and any cached secondary per-node
+// tunnels, reporting disconnects, while keeping the always-on proxy listener
+// bound so Bowel/Mihomo does not hit connection refused in StateLoggedIn.
 func (m *Manager) Disconnect(ctx context.Context) error {
 	m.mu.Lock()
 	if m.state != StateConnected && m.state != StateConnecting {
 		m.mu.Unlock()
+		m.closeSecondaryTunnels(ctx, true)
 		return nil
 	}
 	m.state = StateDisconnecting
@@ -302,28 +463,55 @@ func (m *Manager) Disconnect(ctx context.Context) error {
 		_ = m.client.ReportDevice(ctx, address, mode, true)
 	}
 
-	m.teardown()
+	m.teardownTunnels(ctx, true)
 	m.setState(StateLoggedIn, "")
 	return nil
 }
 
-// Shutdown disconnects any active tunnel and performs graceful terminal logout
+// Shutdown disconnects any active tunnels, closes the always-on proxy listener,
+// stops background maintenance loops, and performs graceful terminal logout
 // when required by the login platform (feilian_v1).
 func (m *Manager) Shutdown(ctx context.Context) error {
+	m.bgMu.Lock()
+	m.bgStopped = true
+	m.bgMu.Unlock()
+	if m.bgCancel != nil {
+		m.bgCancel()
+	}
 	err := m.Disconnect(ctx)
+	m.closeProxy()
+	m.bgWG.Wait()
 	m.client.LogoutGraceful(ctx)
 	return err
 }
 
-// teardown stops loops, the proxy and the device.
-func (m *Manager) teardown() {
+// spawnBG runs fn in a tracked goroutine unless Shutdown has begun.
+func (m *Manager) spawnBG(fn func()) bool {
+	m.bgMu.Lock()
+	if m.bgStopped {
+		m.bgMu.Unlock()
+		return false
+	}
+	m.bgWG.Add(1)
+	m.bgMu.Unlock()
+	go func() {
+		defer m.bgWG.Done()
+		fn()
+	}()
+	return true
+}
+
+// teardownTunnels stops primary background loops, clears the primary tunnel
+// from the always-on proxy (keeping the proxy listener bound), closes the
+// primary WireGuard device, and closes all cached secondary per-node tunnels.
+func (m *Manager) teardownTunnels(ctx context.Context, reportSecondary bool) {
 	m.mu.Lock()
 	cancel := m.cancelLoops
 	proxy := m.proxy
 	device := m.device
-	m.proxy = nil
 	m.device = nil
 	m.cancelLoops = nil
+	m.connGen++
 	m.since = time.Time{}
 	m.txBps, m.rxBps = 0, 0
 	m.lastHandshake = 0
@@ -334,11 +522,12 @@ func (m *Manager) teardown() {
 		cancel()
 	}
 	if proxy != nil {
-		proxy.Close()
+		proxy.SetTunnel(nil, nil)
 	}
 	if device != nil {
 		device.Close()
 	}
+	m.closeSecondaryTunnels(ctx, reportSecondary)
 }
 
 // runSampler periodically samples tunnel byte counters to compute live rates.
@@ -482,6 +671,7 @@ func (m *Manager) refreshTunnelKicked(ctx context.Context, kicked bool) error {
 	proxy := m.proxy
 	oldDevice := m.device
 	oldAddress := m.curAddress
+	startConnGen := m.connGen
 	sinceLast := time.Since(m.lastRefreshAt)
 	if m.state != StateConnected || proxy == nil || oldDevice == nil {
 		m.mu.Unlock()
@@ -509,9 +699,6 @@ func (m *Manager) refreshTunnelKicked(ctx context.Context, kicked bool) error {
 		return err
 	}
 
-	// Swap the proxy onto the new tunnel; new connections use it immediately.
-	proxy.SetTunnel(device, device)
-
 	// Report the new session so the node marks it active.
 	mode := routeModeReport(m.conf.RouteModeOrDefault())
 	_ = m.client.ReportDevice(bctx, wgConf.Address, mode, false)
@@ -519,11 +706,12 @@ func (m *Manager) refreshTunnelKicked(ctx context.Context, kicked bool) error {
 	m.mu.Lock()
 	// A manual disconnect/reconnect may have raced us; if so, abandon the new
 	// tunnel rather than resurrect a torn-down connection.
-	if m.state != StateConnected || m.proxy != proxy {
+	if m.state != StateConnected || m.connGen != startConnGen || m.proxy == nil {
 		m.mu.Unlock()
 		device.Close()
 		return nil
 	}
+	activeProxy := m.proxy
 	m.device = device
 	m.curID = node.ID
 	m.curName = node.EnName
@@ -532,19 +720,26 @@ func (m *Manager) refreshTunnelKicked(ctx context.Context, kicked bool) error {
 	m.lastRefreshAt = time.Now()
 	m.mu.Unlock()
 
+	// Swap the proxy onto the new tunnel; new connections use it immediately.
+	activeProxy.SetTunnel(device, device)
+
 	log.Printf("tunnel refreshed: new session on %s (%s)", node.EnName, wgConf.Address)
 
 	// Drain the old tunnel until connections dialed on it finish (a large asset
 	// download can easily outlive a fixed grace), then close it. Capped so a
 	// wedged connection can't leak devices. Report its disconnect best-effort so
 	// the node frees the session.
-	go func(dev *corplink.NetstackDevice, addr string) {
-		waitDrained(dev, tunnelDrainAfter, tunnelDrainMax, time.Second)
-		if addr != "" {
-			_ = m.client.ReportDevice(context.Background(), addr, mode, true)
+	if !m.spawnBG(func() {
+		waitDrainedCtx(m.bgCtx, oldDevice, tunnelDrainAfter, tunnelDrainMax, time.Second)
+		if oldAddress != "" && m.bgCtx.Err() == nil {
+			rctx, rcancel := context.WithTimeout(m.bgCtx, 2*time.Second)
+			_ = m.client.ReportDevice(rctx, oldAddress, mode, true)
+			rcancel()
 		}
-		dev.Close()
-	}(oldDevice, oldAddress)
+		oldDevice.Close()
+	}) {
+		oldDevice.Close()
+	}
 	return nil
 }
 
@@ -566,10 +761,29 @@ type connCounter interface{ ActiveConns() int64 }
 // waitDrained blocks for at least min, then keeps waiting (polling every step)
 // while dev still has open proxied connections, up to max total.
 func waitDrained(dev connCounter, min, max, step time.Duration) {
+	waitDrainedCtx(context.Background(), dev, min, max, step)
+}
+
+func waitDrainedCtx(ctx context.Context, dev connCounter, min, max, step time.Duration) {
 	deadline := time.Now().Add(max)
-	time.Sleep(min)
+	minTimer := time.NewTimer(min)
+	defer minTimer.Stop()
+	select {
+	case <-ctx.Done():
+		return
+	case <-minTimer.C:
+	}
+	if dev.ActiveConns() <= 0 || !time.Now().Before(deadline) {
+		return
+	}
+	ticker := time.NewTicker(step)
+	defer ticker.Stop()
 	for dev.ActiveConns() > 0 && time.Now().Before(deadline) {
-		time.Sleep(step)
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
 	}
 }
 
@@ -734,7 +948,7 @@ func (m *Manager) reconnect() {
 	m.mu.Unlock()
 
 	log.Printf("wireguard handshake stale; reconnecting tunnel")
-	m.teardown()
+	m.teardownTunnels(context.Background(), false)
 
 	// Retry transient failures: the control API often hiccups (EOF, timeout)
 	// exactly when the data path is churning, and giving up on the first
@@ -751,7 +965,7 @@ func (m *Manager) reconnect() {
 	if err != nil {
 		log.Printf("wireguard reconnect failed: %v", err)
 		m.setState(StateLoggedIn, "reconnect failed: "+err.Error())
-		m.teardown()
+		m.teardownTunnels(context.Background(), false)
 	}
 }
 

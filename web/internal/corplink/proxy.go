@@ -3,6 +3,7 @@ package corplink
 import (
 	"bufio"
 	"context"
+	"crypto/subtle"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -36,9 +37,10 @@ var (
 	// The per-attempt bound stays well under one rotation period: an attempt
 	// hung on a dead-window tunnel should fail (and kick the refresher) fast,
 	// not pin the request to that generation while fresh tunnels come and go.
-	proxyDialTimeout        = 60 * time.Second       // overall per-request budget
-	proxyDialAttemptTimeout = 8 * time.Second        // per-attempt (DNS + connect)
-	dialRetryDelay          = 500 * time.Millisecond // pause before retrying the same tunnel
+	proxyDialTimeout          = 60 * time.Second       // overall per-request budget
+	proxyDialAttemptTimeout   = 8 * time.Second        // per-attempt (DNS + connect) on hot primary tunnel
+	proxyRouterAttemptTimeout = 20 * time.Second       // per-attempt on routed/cold node tunnel
+	dialRetryDelay            = 500 * time.Millisecond // pause before retrying the same tunnel
 
 	// recentDialTTL bounds how long a successfully-dialed destination is
 	// considered representative of live user demand for tunnel-probe purposes.
@@ -70,6 +72,64 @@ type Resolver interface {
 // handshake watchdog treats this as outbound demand.
 type dialActivityMarker interface{ MarkDialActivity() }
 
+// NodeUsernamePrefix marks a per-node routing directive inside a SOCKS5 or
+// HTTP Basic proxy username ("corplink-node-<id>" or "<user>+corplink-node-<id>").
+const NodeUsernamePrefix = "corplink-node-"
+
+// NodeRouter optionally dispatches dials and in-tunnel DNS lookups by CorpLink
+// VPN node ID. nodeID == 0 selects the primary/default tunnel; non-zero selects
+// a specific CorpLink node.
+type NodeRouter interface {
+	DialForNode(ctx context.Context, nodeID int, network, addr string) (net.Conn, error)
+	LookupHostForNode(ctx context.Context, nodeID int, host string) ([]string, error)
+}
+
+type routerResolver struct {
+	router NodeRouter
+	nodeID int
+}
+
+func (r routerResolver) LookupHost(ctx context.Context, host string) ([]string, error) {
+	return r.router.LookupHostForNode(ctx, r.nodeID, host)
+}
+
+// ParseProxyNodeUsername extracts an optional per-node routing ID from a SOCKS5
+// or HTTP Basic username. Supported forms:
+//   - "corplink-node-<id>"          -> baseUser="", nodeID=<id>
+//   - "<user>+corplink-node-<id>"   -> baseUser="<user>", nodeID=<id>
+//   - anything else                 -> baseUser=rawUser, nodeID=0
+func ParseProxyNodeUsername(rawUser string) (baseUser string, nodeID int) {
+	if strings.HasPrefix(rawUser, NodeUsernamePrefix) {
+		if id, ok := parsePositiveNodeID(rawUser[len(NodeUsernamePrefix):]); ok {
+			return "", id
+		}
+		return rawUser, 0
+	}
+	const sep = "+" + NodeUsernamePrefix
+	if idx := strings.LastIndex(rawUser, sep); idx >= 0 {
+		if id, ok := parsePositiveNodeID(rawUser[idx+len(sep):]); ok {
+			return rawUser[:idx], id
+		}
+	}
+	return rawUser, 0
+}
+
+func parsePositiveNodeID(s string) (int, bool) {
+	if s == "" {
+		return 0, false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return 0, false
+		}
+	}
+	id, err := strconv.Atoi(s)
+	if err != nil || id <= 0 {
+		return 0, false
+	}
+	return id, true
+}
+
 // ProxyAuth optionally gates the proxy with username/password credentials
 // (applied to SOCKS5 via RFC 1929 and to HTTP via Proxy-Authorization Basic).
 type ProxyAuth struct {
@@ -81,15 +141,16 @@ func (a *ProxyAuth) required() bool { return a != nil && a.Username != "" }
 
 // MixedProxy serves HTTP CONNECT, plain HTTP forward, and SOCKS5 on a single
 // listener, auto-detecting the protocol from the first byte (like mihomo's
-// mixed-port). All upstream connections are dialed via the provided Dialer so
-// traffic egresses through the VPN tunnel; DNS is resolved in-tunnel.
+// mixed-port). All upstream connections are dialed via the provided Dialer or
+// NodeRouter so traffic egresses through the VPN tunnel; DNS is resolved in-tunnel.
 type MixedProxy struct {
-	// tunMu guards dialer/resolver so a background refresh can swap the proxy
-	// onto a freshly-established tunnel (make-before-break) without dropping the
-	// listener or connections already bound to the previous tunnel.
+	// tunMu guards dialer/resolver/router/auth so a background refresh can swap
+	// the proxy onto a freshly-established tunnel (make-before-break) without
+	// dropping the listener or connections already bound to the previous tunnel.
 	tunMu    sync.RWMutex
 	dialer   Dialer
 	resolver Resolver
+	router   NodeRouter
 	// tunGen increments on every SetTunnel; tunSwapped is closed (and replaced)
 	// at the same time so stalled requests can block until a fresh tunnel is in
 	// place instead of burning retries on a generation that already failed.
@@ -110,8 +171,8 @@ type MixedProxy struct {
 	auth *ProxyAuth
 
 	dnsMu    sync.Mutex
-	dnsCache map[string]dnsCacheEntry
-	dnsCalls map[string]*dnsLookupCall
+	dnsCache map[dnsCacheKey]dnsCacheEntry
+	dnsCalls map[dnsCacheKey]*dnsLookupCall
 
 	// recentMu guards recentDials: destinations (ip:port) recently dialed
 	// successfully through the tunnel, most-recent-first. The refresher probes
@@ -139,6 +200,11 @@ type MixedProxy struct {
 	assets *assetCache
 }
 
+type dnsCacheKey struct {
+	nodeID int
+	host   string
+}
+
 type dnsCacheEntry struct {
 	addrs   []string
 	expires time.Time
@@ -163,12 +229,48 @@ func NewMixedProxy(dialer Dialer, auth *ProxyAuth) *MixedProxy {
 		resolver:   resolver,
 		tunSwapped: make(chan struct{}),
 		auth:       auth,
-		dnsCache:   make(map[string]dnsCacheEntry),
-		dnsCalls:   make(map[string]*dnsLookupCall),
+		dnsCache:   make(map[dnsCacheKey]dnsCacheEntry),
+		dnsCalls:   make(map[dnsCacheKey]*dnsLookupCall),
 		closed:     make(chan struct{}),
 		assets:     newAssetCache(assetCacheBudget),
 		liveHosts:  make(map[string]time.Time),
 	}
+}
+
+// NewMixedProxyWithRouter creates an always-on proxy backed by router for
+// per-node routing and on-demand connection. dialer/resolver may still be
+// updated via SetTunnel for the primary hot tunnel.
+func NewMixedProxyWithRouter(router NodeRouter, auth *ProxyAuth) *MixedProxy {
+	p := NewMixedProxy(nil, auth)
+	p.router = router
+	return p
+}
+
+// SetRouter sets or clears the per-node router.
+func (p *MixedProxy) SetRouter(router NodeRouter) {
+	p.tunMu.Lock()
+	p.router = router
+	p.tunMu.Unlock()
+}
+
+// SetAuth updates the proxy authentication credentials dynamically.
+func (p *MixedProxy) SetAuth(auth *ProxyAuth) {
+	p.tunMu.Lock()
+	p.auth = auth
+	p.tunMu.Unlock()
+}
+
+func (p *MixedProxy) currentAuth() *ProxyAuth {
+	p.tunMu.RLock()
+	defer p.tunMu.RUnlock()
+	return p.auth
+}
+
+// ClearDNSCache drops all cached in-tunnel DNS answers (e.g. on disconnect).
+func (p *MixedProxy) ClearDNSCache() {
+	p.dnsMu.Lock()
+	clear(p.dnsCache)
+	p.dnsMu.Unlock()
 }
 
 // markHostLive records a successful dial to host, making later failures
@@ -206,6 +308,9 @@ func (p *MixedProxy) SetTunnel(dialer Dialer, resolver Resolver) {
 	close(p.tunSwapped)
 	p.tunSwapped = make(chan struct{})
 	p.tunMu.Unlock()
+	if dialer == nil {
+		p.ClearDNSCache()
+	}
 }
 
 // tunnelGen returns the current tunnel generation and a channel that is closed
@@ -273,6 +378,12 @@ func (p *MixedProxy) tunnel() (Dialer, Resolver) {
 	return p.dialer, p.resolver
 }
 
+func (p *MixedProxy) tunnelAndRouter() (Dialer, Resolver, NodeRouter) {
+	p.tunMu.RLock()
+	defer p.tunMu.RUnlock()
+	return p.dialer, p.resolver, p.router
+}
+
 // ListenAndServe binds listenAddr and serves until Close is called.
 func (p *MixedProxy) ListenAndServe(listenAddr string) error {
 	ln, err := net.Listen("tcp", listenAddr)
@@ -338,31 +449,9 @@ func (p *MixedProxy) handle(client net.Conn) {
 // --- SOCKS5 (RFC 1928 / 1929) -------------------------------------------
 
 func (p *MixedProxy) handleSocks5(client net.Conn, br *bufio.Reader) {
-	// greeting: VER NMETHODS METHODS...
-	ver, _ := br.ReadByte()
-	if ver != 0x05 {
+	nodeID, ok := p.negotiateSOCKS5(client, br)
+	if !ok {
 		return
-	}
-	nmethods, err := br.ReadByte()
-	if err != nil {
-		return
-	}
-	methods := make([]byte, nmethods)
-	if _, err := io.ReadFull(br, methods); err != nil {
-		return
-	}
-
-	if p.auth.required() {
-		if !containsByte(methods, 0x02) {
-			_, _ = client.Write([]byte{0x05, 0xff}) // no acceptable methods
-			return
-		}
-		_, _ = client.Write([]byte{0x05, 0x02}) // username/password
-		if !p.socks5Auth(client, br) {
-			return
-		}
-	} else {
-		_, _ = client.Write([]byte{0x05, 0x00}) // no auth
 	}
 
 	// request: VER CMD RSV ATYP DST.ADDR DST.PORT
@@ -389,9 +478,13 @@ func (p *MixedProxy) handleSocks5(client net.Conn, br *bufio.Reader) {
 	}
 	port := binary.BigEndian.Uint16(portBuf[:])
 
-	upstream, err := p.dialContext(context.Background(), "tcp", host, strconv.Itoa(int(port)))
+	// Extend client deadline past proxyDialTimeout so a cold multi-node tunnel
+	// build doesn't expire the client socket before the SOCKS5 reply is sent.
+	_ = client.SetDeadline(time.Now().Add(proxyDialTimeout + 10*time.Second))
+
+	upstream, err := p.dialContextForNode(context.Background(), nodeID, "tcp", host, strconv.Itoa(int(port)))
 	if err != nil {
-		log.Printf("socks5 dial %s:%d failed: %v", host, port, err)
+		log.Printf("socks5 dial node=%d %s:%d failed: %v", nodeID, host, port, err)
 		socks5Reply(client, 0x05) // connection refused
 		return
 	}
@@ -403,13 +496,79 @@ func (p *MixedProxy) handleSocks5(client net.Conn, br *bufio.Reader) {
 	relay(client, upstream, br)
 }
 
-// dialContext dials host:port through the active tunnel, retrying with a fresh
-// tunnel snapshot when an attempt times out. A request that lands in the dead
-// window of a tunnel rotation (gateway cut the data path; refresher hasn't
-// swapped yet) hangs its first attempt; capping each attempt at
-// proxyDialAttemptTimeout and re-snapshotting the tunnel lets the retry ride
-// the freshly-swapped tunnel instead of returning 502 after the full budget.
+// negotiateSOCKS5 runs the RFC 1928 method selection and (when selected) RFC
+// 1929 username/password subnegotiation, returning the parsed target nodeID.
+//
+// CRITICAL RFC 1929 detail: even when proxy_auth_enabled is false, if the
+// client offers method 0x02 (USERNAME/PASSWORD, even alongside 0x00), we MUST
+// select 0x02 so mihomo/Bowel actually transmits "corplink-node-<id>". Any
+// password is accepted while proxy_auth_enabled is false; when enabled, both
+// the stripped base username and password are validated strictly.
+func (p *MixedProxy) negotiateSOCKS5(client net.Conn, br *bufio.Reader) (int, bool) {
+	// greeting: VER NMETHODS METHODS...
+	ver, _ := br.ReadByte()
+	if ver != 0x05 {
+		return 0, false
+	}
+	nmethods, err := br.ReadByte()
+	if err != nil {
+		return 0, false
+	}
+	methods := make([]byte, nmethods)
+	if _, err := io.ReadFull(br, methods); err != nil {
+		return 0, false
+	}
+
+	auth := p.currentAuth()
+	if auth.required() {
+		if !containsByte(methods, 0x02) {
+			_, _ = client.Write([]byte{0x05, 0xff}) // no acceptable methods
+			return 0, false
+		}
+		_, _ = client.Write([]byte{0x05, 0x02}) // username/password
+		return p.socks5Auth(client, br)
+	}
+
+	if containsByte(methods, 0x02) {
+		_, _ = client.Write([]byte{0x05, 0x02}) // username/password for per-node routing
+		return p.socks5Auth(client, br)
+	}
+	if containsByte(methods, 0x00) {
+		_, _ = client.Write([]byte{0x05, 0x00}) // no auth
+		return 0, true
+	}
+	_, _ = client.Write([]byte{0x05, 0xff}) // no acceptable methods
+	return 0, false
+}
+
+// authenticateProxyUser parses any per-node suffix from rawUser and checks
+// credentials when proxy auth is enabled.
+func (p *MixedProxy) authenticateProxyUser(rawUser, pass string) (int, bool) {
+	baseUser, nodeID := ParseProxyNodeUsername(rawUser)
+	auth := p.currentAuth()
+	if !auth.required() {
+		return nodeID, true
+	}
+	userOK := subtle.ConstantTimeCompare([]byte(baseUser), []byte(auth.Username)) == 1
+	passOK := subtle.ConstantTimeCompare([]byte(pass), []byte(auth.Password)) == 1
+	if !userOK || !passOK {
+		return 0, false
+	}
+	return nodeID, true
+}
+
+// dialContext dials host:port through the primary tunnel (nodeID=0).
 func (p *MixedProxy) dialContext(ctx context.Context, network, host, port string) (net.Conn, error) {
+	return p.dialContextForNode(ctx, 0, network, host, port)
+}
+
+// dialContextForNode dials host:port through the target node (0 = primary
+// tunnel), retrying with a fresh tunnel snapshot when an attempt times out. A
+// request that lands in the dead window of a tunnel rotation (gateway cut the
+// data path; refresher hasn't swapped yet) hangs its first attempt; capping
+// each attempt and re-snapshotting the tunnel lets the retry ride the
+// freshly-swapped tunnel instead of returning 502 after the full budget.
+func (p *MixedProxy) dialContextForNode(ctx context.Context, nodeID int, network, host, port string) (net.Conn, error) {
 	if _, ok := ctx.Deadline(); !ok {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, proxyDialTimeout)
@@ -418,16 +577,18 @@ func (p *MixedProxy) dialContext(ctx context.Context, network, host, port string
 
 	var lastErr error
 	for {
-		conn, err := p.dialOnce(ctx, network, host, port)
+		conn, err := p.dialOnceForNode(ctx, nodeID, network, host, port)
 		if err == nil {
-			// Record the destination IP as live demand for refresh probing. For
-			// hostname dials the conn's remote addr carries the resolved IP.
-			if net.ParseIP(host) != nil {
-				p.recordRecentDial(net.JoinHostPort(host, port))
-			} else if remote := conn.RemoteAddr(); remote != nil {
-				p.recordRecentDial(remote.String())
+			if nodeID == 0 {
+				// Record the destination IP as live demand for refresh probing. For
+				// hostname dials the conn's remote addr carries the resolved IP.
+				if net.ParseIP(host) != nil {
+					p.recordRecentDial(net.JoinHostPort(host, port))
+				} else if remote := conn.RemoteAddr(); remote != nil {
+					p.recordRecentDial(remote.String())
+				}
+				p.markHostLive(host)
 			}
-			p.markHostLive(host)
 			return conn, nil
 		}
 		if ctx.Err() != nil {
@@ -444,12 +605,10 @@ func (p *MixedProxy) dialContext(ctx context.Context, network, host, port string
 			return nil, err
 		}
 		// A timed-out attempt against a host that recently dialed fine is the
-		// signature of a dead-window tunnel: tell the refresher to rotate now
-		// rather than letting this request burn its whole budget waiting for
-		// the periodic timer. Hosts with no recent success don't qualify —
-		// they may simply be unreachable (e.g. OS connectivity probes leaking
-		// into the proxy), and kicking on those would thrash rotations.
-		if p.hostWasLive(host) {
+		// signature of a dead-window primary tunnel: tell the refresher to rotate
+		// now rather than letting this request burn its whole budget waiting for
+		// the periodic timer. Secondary node timeouts are handled by NodeRouter.
+		if nodeID == 0 && p.hostWasLive(host) {
 			p.kickRefresh()
 		}
 		lastErr = err
@@ -461,35 +620,71 @@ func (p *MixedProxy) dialContext(ctx context.Context, network, host, port string
 	}
 }
 
-// dialOnce performs a single dial attempt (in-tunnel DNS + connect) against the
-// currently active tunnel, bounded by proxyDialAttemptTimeout.
-func (p *MixedProxy) dialOnce(ctx context.Context, network, host, port string) (net.Conn, error) {
+// dialOnceForNode performs a single dial attempt (in-tunnel DNS + connect)
+// against the primary tunnel or NodeRouter.
+func (p *MixedProxy) dialOnceForNode(ctx context.Context, nodeID int, network, host, port string) (net.Conn, error) {
 	// Snapshot the active tunnel per attempt so a mid-request refresh swap is
 	// picked up by the next attempt.
-	dialer, resolver := p.tunnel()
+	dialer, resolver, router := p.tunnelAndRouter()
 
-	// Record outbound demand at the entry point — before in-tunnel DNS and the
-	// dial — so a tunnel dead enough to hang even DNS resolution still registers
-	// as "in use" for the handshake watchdog. Without this, a request that stalls
-	// in lookupHost never reaches DialContext and the watchdog can't see demand.
+	// Hot path for primary tunnel (nodeID == 0) when already connected.
+	if nodeID == 0 && dialer != nil {
+		if m, ok := dialer.(dialActivityMarker); ok {
+			m.MarkDialActivity()
+		}
+		actx, cancel := context.WithTimeout(ctx, proxyDialAttemptTimeout)
+		defer cancel()
+		return p.dialWithPair(actx, 0, dialer, resolver, network, host, port)
+	}
+
+	// Routed path: explicit nodeID != 0, or nodeID == 0 while not yet connected
+	// (serialized on-demand auto-connect inside NodeRouter).
+	if router != nil {
+		actx, cancel := context.WithTimeout(ctx, proxyRouterAttemptTimeout)
+		defer cancel()
+		if net.ParseIP(host) != nil {
+			return router.DialForNode(actx, nodeID, network, net.JoinHostPort(host, port))
+		}
+		addrs, err := p.lookupHostForNode(actx, nodeID, routerResolver{router: router, nodeID: nodeID}, host)
+		if err != nil {
+			return nil, err
+		}
+		var lastErr error
+		for _, addr := range addrs {
+			upstream, err := router.DialForNode(actx, nodeID, network, net.JoinHostPort(addr, port))
+			if err == nil {
+				return upstream, nil
+			}
+			lastErr = err
+		}
+		if lastErr != nil {
+			return nil, lastErr
+		}
+		return nil, &net.DNSError{Err: "no addresses found", Name: host}
+	}
+
+	if dialer == nil {
+		return nil, errors.New("tunnel not connected")
+	}
 	if m, ok := dialer.(dialActivityMarker); ok {
 		m.MarkDialActivity()
 	}
-
 	actx, cancel := context.WithTimeout(ctx, proxyDialAttemptTimeout)
 	defer cancel()
+	return p.dialWithPair(actx, nodeID, dialer, resolver, network, host, port)
+}
 
+func (p *MixedProxy) dialWithPair(ctx context.Context, nodeID int, dialer Dialer, resolver Resolver, network, host, port string) (net.Conn, error) {
 	if net.ParseIP(host) != nil || resolver == nil {
-		return dialer.DialContext(actx, network, net.JoinHostPort(host, port))
+		return dialer.DialContext(ctx, network, net.JoinHostPort(host, port))
 	}
-
-	addrs, err := p.lookupHost(actx, resolver, host)
+	addrs, err := p.lookupHostForNode(ctx, nodeID, resolver, host)
 	if err != nil {
 		return nil, err
 	}
 	var lastErr error
 	for _, addr := range addrs {
-		upstream, err := dialer.DialContext(actx, network, net.JoinHostPort(addr, port))
+		upstream, err := dialer.DialContext(ctx, network, net.JoinHostPort(addr, port))
 		if err == nil {
 			return upstream, nil
 		}
@@ -561,14 +756,19 @@ func isRetryableDialError(err error) bool {
 }
 
 func (p *MixedProxy) lookupHost(ctx context.Context, resolver Resolver, host string) ([]string, error) {
+	return p.lookupHostForNode(ctx, 0, resolver, host)
+}
+
+func (p *MixedProxy) lookupHostForNode(ctx context.Context, nodeID int, resolver Resolver, host string) ([]string, error) {
+	key := dnsCacheKey{nodeID: nodeID, host: host}
 	now := time.Now()
 	p.dnsMu.Lock()
-	if entry, ok := p.dnsCache[host]; ok && now.Before(entry.expires) {
+	if entry, ok := p.dnsCache[key]; ok && now.Before(entry.expires) {
 		addrs := append([]string(nil), entry.addrs...)
 		p.dnsMu.Unlock()
 		return addrs, nil
 	}
-	if call, ok := p.dnsCalls[host]; ok {
+	if call, ok := p.dnsCalls[key]; ok {
 		p.dnsMu.Unlock()
 		select {
 		case <-call.done:
@@ -581,21 +781,21 @@ func (p *MixedProxy) lookupHost(ctx context.Context, resolver Resolver, host str
 		}
 	}
 	call := &dnsLookupCall{done: make(chan struct{})}
-	p.dnsCalls[host] = call
+	p.dnsCalls[key] = call
 	p.dnsMu.Unlock()
 
 	addrs, err := p.resolveHost(ctx, resolver, host)
 
 	p.dnsMu.Lock()
 	if err == nil {
-		p.dnsCache[host] = dnsCacheEntry{
+		p.dnsCache[key] = dnsCacheEntry{
 			addrs:   append([]string(nil), addrs...),
 			expires: now.Add(dnsCacheTTL),
 		}
 	}
 	call.addrs = append([]string(nil), addrs...)
 	call.err = err
-	delete(p.dnsCalls, host)
+	delete(p.dnsCalls, key)
 	close(call.done)
 	p.dnsMu.Unlock()
 
@@ -608,6 +808,15 @@ func (p *MixedProxy) resolveHost(ctx context.Context, resolver Resolver, host st
 		addrs, err := resolver.LookupHost(ctx, host)
 		if err != nil {
 			lastErr = err
+			if ctx.Err() != nil {
+				return nil, lastErr
+			}
+			// Only retry genuine DNS errors; non-DNS failures (e.g. logged out,
+			// OTP required, unknown node) fail fast.
+			var dnsErr *net.DNSError
+			if !errors.As(err, &dnsErr) {
+				return nil, lastErr
+			}
 			continue
 		}
 		ips := make([]string, 0, len(addrs))
@@ -653,35 +862,36 @@ func tuneProxyConn(conn net.Conn) {
 	}
 }
 
-func (p *MixedProxy) socks5Auth(client net.Conn, br *bufio.Reader) bool {
+func (p *MixedProxy) socks5Auth(client net.Conn, br *bufio.Reader) (int, bool) {
 	// VER ULEN UNAME PLEN PASSWD
 	ver, _ := br.ReadByte()
 	if ver != 0x01 {
-		return false
+		_, _ = client.Write([]byte{0x01, 0x01})
+		return 0, false
 	}
 	ulen, err := br.ReadByte()
 	if err != nil {
-		return false
+		return 0, false
 	}
 	uname := make([]byte, ulen)
 	if _, err := io.ReadFull(br, uname); err != nil {
-		return false
+		return 0, false
 	}
 	plen, err := br.ReadByte()
 	if err != nil {
-		return false
+		return 0, false
 	}
 	passwd := make([]byte, plen)
 	if _, err := io.ReadFull(br, passwd); err != nil {
-		return false
+		return 0, false
 	}
-	ok := string(uname) == p.auth.Username && string(passwd) == p.auth.Password
+	nodeID, ok := p.authenticateProxyUser(string(uname), string(passwd))
 	if ok {
 		_, _ = client.Write([]byte{0x01, 0x00})
-	} else {
-		_, _ = client.Write([]byte{0x01, 0x01})
+		return nodeID, true
 	}
-	return ok
+	_, _ = client.Write([]byte{0x01, 0x01})
+	return 0, false
 }
 
 func readSocksAddr(br *bufio.Reader, atyp byte) (string, error) {

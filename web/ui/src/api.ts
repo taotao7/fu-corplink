@@ -85,6 +85,9 @@ export interface ConfigView {
   upstream_proxy: string;
   account_type: string;
   poll_tps_auth: boolean;
+  sub_token: string;
+  sub_export_path: string;
+  admin_auth_enabled: boolean;
   company_name: string;
   username: string;
 }

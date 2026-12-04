@@ -53,6 +53,10 @@ func (s *Server) routes(mux *http.ServeMux) {
 	mux.HandleFunc("/api/logout", guard(s.handleLogout))
 	mux.HandleFunc("/api/config", guard(s.handleConfig))
 
+	// Mihomo / Bowel subscription endpoint has its own auth gate (allows admin
+	// cookie OR ?token=<sub_token> when admin_auth_enabled is true).
+	mux.HandleFunc("/api/sub", s.handleSub)
+
 	// admin endpoints are not behind the gate (they establish it)
 	mux.HandleFunc("/api/admin/auth", s.handleAdminAuth)
 	mux.HandleFunc("/api/admin/login", s.handleAdminLogin)

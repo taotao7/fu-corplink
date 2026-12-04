@@ -141,12 +141,22 @@ func hostOf(rawURL string) (string, error) {
 // request issues an API call, attaches deterministic cookies / csrf-token /
 // jwt-token / v1 request signature headers, and decodes the standard envelope.
 func (c *Client) request(ctx context.Context, api apiName, body map[string]any, out any) (*rawResp, error) {
+	return c.requestWithBase(ctx, api, "", body, out)
+}
+
+// requestWithBase is like request, but when baseOverride is non-empty uses it
+// directly instead of c.vpnBase or conf.Server. This lets per-node data-plane
+// calls target a specific node endpoint without mutating c.vpnBase.
+func (c *Client) requestWithBase(ctx context.Context, api apiName, baseOverride string, body map[string]any, out any) (*rawResp, error) {
 	snap := c.conf.Snapshot()
-	base := snap.Server
-	if api.isVPNScoped() {
-		c.mu.Lock()
-		base = c.vpnBase
-		c.mu.Unlock()
+	base := baseOverride
+	if base == "" {
+		base = snap.Server
+		if api.isVPNScoped() {
+			c.mu.Lock()
+			base = c.vpnBase
+			c.mu.Unlock()
+		}
 	}
 	if base == "" {
 		return nil, fmt.Errorf("server url missing for %s", api)
@@ -715,6 +725,40 @@ func (c *Client) prepareVPNEndpoint(host string, apiPort uint16) (*url.URL, erro
 // FetchPeerInfo performs the signed WireGuard handshake exchange with the
 // active node, sending our public key, OTP, and jwt-token header.
 func (c *Client) FetchPeerInfo(ctx context.Context, otpOverride string) (*respWgInfo, error) {
+	return c.fetchPeerInfoWithBase(ctx, "", otpOverride)
+}
+
+// FetchPeerInfoForNode probes node via /vpn/ping (capturing its node-issued
+// vpn-token cookie), copies control-plane session cookies onto the node host,
+// and executes the signed /vpn/conn handshake against that specific node
+// WITHOUT mutating c.vpnBase (so primary-tunnel ReportDevice calls are never
+// redirected onto a secondary node). Callers should serialize concurrent calls.
+func (c *Client) FetchPeerInfoForNode(ctx context.Context, node VPNInfo, otpOverride string) (*respWgInfo, error) {
+	serverRaw := c.conf.Snapshot().Server
+	endpointURL, err := vpnEndpointURL(serverRaw, node.IP, node.APIPort)
+	if err != nil {
+		return nil, err
+	}
+	srcHost, err := hostOf(serverRaw)
+	if err != nil {
+		return nil, err
+	}
+
+	pingRes, pingErr := c.pingNode(ctx, node.IP, node.APIPort)
+	c.jar.copyHost(srcHost, endpointURL.Hostname())
+	if pingRes != nil && len(pingRes.cookies) > 0 {
+		c.jar.SetCookies(endpointURL, pingRes.cookies)
+	}
+
+	base := strings.TrimRight(endpointURL.String(), "/")
+	info, err := c.fetchPeerInfoWithBase(ctx, base, otpOverride)
+	if err != nil && pingErr != nil && strings.Contains(err.Error(), "vpn-token cookie missing") {
+		return nil, fmt.Errorf("%w (node ping failed: %v)", err, pingErr)
+	}
+	return info, err
+}
+
+func (c *Client) fetchPeerInfoWithBase(ctx context.Context, baseOverride, otpOverride string) (*respWgInfo, error) {
 	otp := otpOverride
 	if otp == "" {
 		var err error
@@ -728,7 +772,7 @@ func (c *Client) FetchPeerInfo(ctx context.Context, otpOverride string) (*respWg
 		"otp":        otp,
 	}
 	var info respWgInfo
-	raw, err := c.request(ctx, apiConnectVPN, body, &info)
+	raw, err := c.requestWithBase(ctx, apiConnectVPN, baseOverride, body, &info)
 	if err != nil {
 		return nil, err
 	}
@@ -756,8 +800,22 @@ func (c *Client) activateNode(v VPNInfo, probeCookies []*http.Cookie) error {
 }
 
 // ReportDevice sends a connect (type 100) or disconnect (type 101) status
-// report to the node for the given tunnel address / mode.
+// report to the active primary node for the given tunnel address / mode.
 func (c *Client) ReportDevice(ctx context.Context, address, mode string, disconnect bool) error {
+	return c.reportDeviceWithBase(ctx, "", address, mode, disconnect)
+}
+
+// ReportDeviceForNode sends a connect or disconnect status report to a specific
+// VPN node endpoint without touching c.vpnBase.
+func (c *Client) ReportDeviceForNode(ctx context.Context, node VPNInfo, address, mode string, disconnect bool) error {
+	endpointURL, err := vpnEndpointURL(c.conf.Snapshot().Server, node.IP, node.APIPort)
+	if err != nil {
+		return err
+	}
+	return c.reportDeviceWithBase(ctx, strings.TrimRight(endpointURL.String(), "/"), address, mode, disconnect)
+}
+
+func (c *Client) reportDeviceWithBase(ctx context.Context, baseOverride, address, mode string, disconnect bool) error {
 	reportType := "100"
 	api := apiKeepAliveVPN
 	if disconnect {
@@ -770,7 +828,7 @@ func (c *Client) ReportDevice(ctx context.Context, address, mode string, disconn
 		"mode":       mode,
 		"type":       reportType,
 	}
-	raw, err := c.request(ctx, api, body, nil)
+	raw, err := c.requestWithBase(ctx, api, baseOverride, body, nil)
 	if err != nil {
 		return err
 	}

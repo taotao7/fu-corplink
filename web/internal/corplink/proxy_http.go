@@ -69,7 +69,8 @@ func (p *MixedProxy) handleHTTP(client net.Conn, br *bufio.Reader) {
 	}
 
 	for {
-		if p.auth.required() && !p.checkHTTPAuth(req) {
+		nodeID, ok := p.parseHTTPProxyAuth(req)
+		if !ok {
 			_, _ = client.Write([]byte("HTTP/1.1 407 Proxy Authentication Required\r\n" +
 				"Proxy-Authenticate: Basic realm=\"corplink\"\r\n" +
 				"Content-Length: 0\r\n\r\n"))
@@ -77,10 +78,10 @@ func (p *MixedProxy) handleHTTP(client net.Conn, br *bufio.Reader) {
 		}
 
 		if req.Method == http.MethodConnect {
-			p.handleConnect(client, req)
+			p.handleConnect(client, req, nodeID)
 			return
 		}
-		if !p.handleForward(client, br, req) {
+		if !p.handleForward(client, br, req, nodeID) {
 			return
 		}
 		// next request on the kept-alive client conn
@@ -92,22 +93,43 @@ func (p *MixedProxy) handleHTTP(client net.Conn, br *bufio.Reader) {
 	}
 }
 
-func (p *MixedProxy) checkHTTPAuth(req *http.Request) bool {
-	const prefix = "Basic "
+// parseHTTPProxyAuth parses an optional HTTP Basic Proxy-Authorization header,
+// extracts any per-node routing ID ("corplink-node-<id>" or
+// "<user>+corplink-node-<id>"), and enforces proxy credentials when enabled.
+func (p *MixedProxy) parseHTTPProxyAuth(req *http.Request) (int, bool) {
 	h := req.Header.Get("Proxy-Authorization")
-	if !strings.HasPrefix(h, prefix) {
-		return false
+	if h == "" {
+		if p.currentAuth().required() {
+			return 0, false
+		}
+		return 0, true
 	}
-	raw, err := base64.StdEncoding.DecodeString(strings.TrimPrefix(h, prefix))
+	const prefix = "Basic "
+	if len(h) < len(prefix) || !strings.EqualFold(h[:len(prefix)], prefix) {
+		if p.currentAuth().required() {
+			return 0, false
+		}
+		return 0, true
+	}
+	raw, err := base64.StdEncoding.DecodeString(strings.TrimSpace(h[len(prefix):]))
 	if err != nil {
-		return false
+		if p.currentAuth().required() {
+			return 0, false
+		}
+		return 0, true
 	}
 	user, pass, ok := strings.Cut(string(raw), ":")
-	return ok && user == p.auth.Username && pass == p.auth.Password
+	if !ok {
+		if p.currentAuth().required() {
+			return 0, false
+		}
+		return 0, true
+	}
+	return p.authenticateProxyUser(user, pass)
 }
 
 // handleConnect establishes a tunnel for an HTTP CONNECT request (HTTPS).
-func (p *MixedProxy) handleConnect(client net.Conn, req *http.Request) {
+func (p *MixedProxy) handleConnect(client net.Conn, req *http.Request, nodeID int) {
 	host, port := splitHostPortDefault(req.Host, "443")
 	if host == "" {
 		_, _ = client.Write([]byte("HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n"))
@@ -132,15 +154,16 @@ func (p *MixedProxy) handleConnect(client net.Conn, req *http.Request) {
 			if inner.Host == "" {
 				inner.Host = req.Host
 			}
-			if !p.handleForward(client, br, inner) {
+			if !p.handleForward(client, br, inner, nodeID) {
 				return
 			}
 			_ = client.SetDeadline(time.Now().Add(forwardIdleTimeout))
 		}
 	}
-	upstream, err := p.dialContext(context.Background(), "tcp", host, port)
+	_ = client.SetDeadline(time.Now().Add(proxyDialTimeout + 10*time.Second))
+	upstream, err := p.dialContextForNode(context.Background(), nodeID, "tcp", host, port)
 	if err != nil {
-		log.Printf("http connect dial %s:%s failed: %v", host, port, err)
+		log.Printf("http connect dial node=%d %s:%s failed: %v", nodeID, host, port, err)
 		_, _ = client.Write([]byte("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n"))
 		return
 	}
@@ -186,7 +209,7 @@ type forwardState struct {
 // gateway revoking the session under a large download), resumes it on a
 // fresh tunnel with a Range request so the client sees one seamless
 // response. Returns true if the client conn can serve another request.
-func (p *MixedProxy) handleForward(client net.Conn, br *bufio.Reader, req *http.Request) bool {
+func (p *MixedProxy) handleForward(client net.Conn, br *bufio.Reader, req *http.Request, nodeID int) bool {
 	host := req.Host
 	if host == "" {
 		host = req.URL.Host
@@ -225,7 +248,7 @@ func (p *MixedProxy) handleForward(client net.Conn, br *bufio.Reader, req *http.
 
 	// Protocol upgrades (websockets) need a raw bidirectional pipe.
 	if req.Header.Get("Upgrade") != "" {
-		p.forwardRaw(client, br, req, body, host, port)
+		p.forwardRaw(client, br, req, body, host, port, nodeID)
 		return false
 	}
 
@@ -284,7 +307,7 @@ func (p *MixedProxy) handleForward(client net.Conn, br *bufio.Reader, req *http.
 	for attempt := 0; attempt < forwardMaxAttempts; attempt++ {
 		gen, _ := p.tunnelGen()
 		before := st.relayed + int64(len(st.pending))
-		switch p.forwardOnce(client, req, body, st, host, port, canRetry) {
+		switch p.forwardOnce(client, req, body, st, host, port, canRetry, nodeID) {
 		case fwdDone:
 			return !st.closeAfter
 		case fwdAbort:
@@ -322,10 +345,18 @@ func (p *MixedProxy) handleForward(client net.Conn, br *bufio.Reader, req *http.
 			// relayed, or a recent successful dial to the host), so a
 			// perpetually-unreachable destination (e.g. OS connectivity
 			// probes leaking into the proxy) can't thrash the rotation cadence.
-			if st.relayed+int64(len(st.pending)) > 0 || p.hostWasLive(hostnameOnly(host)) {
-				p.kickRefresh()
+			if nodeID == 0 {
+				if st.relayed+int64(len(st.pending)) > 0 || p.hostWasLive(hostnameOnly(host)) {
+					p.kickRefresh()
+				}
+				p.waitTunnelSwap(gen, forwardSwapWait)
+			} else {
+				select {
+				case <-time.After(dialRetryDelay):
+				case <-p.closed:
+					return false
+				}
 			}
-			p.waitTunnelSwap(gen, forwardSwapWait)
 		}
 	}
 	if !st.headerSent {
@@ -353,10 +384,10 @@ func (p *MixedProxy) savePartial(st *forwardState) {
 // tunnel, send the request (with a Range header when resuming a partially
 // relayed body), and relay the response with stall detection. canRetry selects
 // the tighter first-byte timeout for requests that will be retried on failure.
-func (p *MixedProxy) forwardOnce(client net.Conn, req *http.Request, body []byte, st *forwardState, host, port string, canRetry bool) int {
-	upstream, err := p.dialContext(context.Background(), "tcp", hostnameOnly(host), port)
+func (p *MixedProxy) forwardOnce(client net.Conn, req *http.Request, body []byte, st *forwardState, host, port string, canRetry bool, nodeID int) int {
+	upstream, err := p.dialContextForNode(context.Background(), nodeID, "tcp", hostnameOnly(host), port)
 	if err != nil {
-		log.Printf("http forward dial %s:%s failed: %v", hostnameOnly(host), port, err)
+		log.Printf("http forward dial node=%d %s:%s failed: %v", nodeID, hostnameOnly(host), port, err)
 		// A dead-tunnel dial (timeout after dialContext's own retry budget) is
 		// still worth another forward-level attempt after the next tunnel swap;
 		// a definitive refusal is a real answer.
@@ -697,10 +728,10 @@ func writeForwardHeader(client net.Conn, resp *http.Response, closeAfter bool) (
 
 // forwardRaw serves a protocol-upgrade request (websocket) as a raw
 // bidirectional pipe on a single upstream conn — no resume semantics.
-func (p *MixedProxy) forwardRaw(client net.Conn, br *bufio.Reader, req *http.Request, body []byte, host, port string) {
-	upstream, err := p.dialContext(context.Background(), "tcp", hostnameOnly(host), port)
+func (p *MixedProxy) forwardRaw(client net.Conn, br *bufio.Reader, req *http.Request, body []byte, host, port string, nodeID int) {
+	upstream, err := p.dialContextForNode(context.Background(), nodeID, "tcp", hostnameOnly(host), port)
 	if err != nil {
-		log.Printf("http forward dial %s:%s failed: %v", hostnameOnly(host), port, err)
+		log.Printf("http forward dial node=%d %s:%s failed: %v", nodeID, hostnameOnly(host), port, err)
 		_, _ = client.Write([]byte("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n"))
 		return
 	}

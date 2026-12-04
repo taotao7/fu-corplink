@@ -151,12 +151,14 @@ func newSessionID() string {
 
 // Logout signs out the upstream corplink session and resets state.
 func (m *Manager) Logout(ctx context.Context) error {
-	m.teardown()
+	m.teardownTunnels(ctx, false)
+	m.clearServerCache()
 	err := m.client.Logout(ctx)
 	m.mu.Lock()
 	m.state = StateLoggedOut
 	m.curID = 0
 	m.curName = ""
+	m.curAddress = ""
 	m.lastErr = ""
 	m.mu.Unlock()
 	m.conf.Mutate(func(cfg *corplink.Config) {

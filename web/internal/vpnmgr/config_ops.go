@@ -3,6 +3,7 @@ package vpnmgr
 import (
 	"context"
 	"fmt"
+	"log"
 	"net/netip"
 	"strings"
 
@@ -58,6 +59,9 @@ type ConfigView struct {
 	UpstreamProxy        string    `json:"upstream_proxy"`
 	AccountType          string    `json:"account_type"`
 	PollTPSAuth          bool      `json:"poll_tps_auth"`
+	SubToken             string    `json:"sub_token"`
+	SubExportPath        string    `json:"sub_export_path"`
+	AdminAuthEnabled     bool      `json:"admin_auth_enabled"`
 	CompanyName          string    `json:"company_name"`
 	Username             string    `json:"username"`
 }
@@ -86,6 +90,9 @@ func (m *Manager) ConfigView() ConfigView {
 		UpstreamProxy:        snap.UpstreamProxy,
 		AccountType:          snap.AccountTypeOrDefault(),
 		PollTPSAuth:          snap.PollTPSAuth,
+		SubToken:             snap.SubToken,
+		SubExportPath:        snap.SubExportPath,
+		AdminAuthEnabled:     snap.AdminAuthEnabled,
 		CompanyName:          snap.CompanyName,
 		Username:             snap.Username,
 	}
@@ -110,6 +117,8 @@ type ConfigUpdate struct {
 	UpstreamProxy       *string   `json:"upstream_proxy"`
 	AccountType         *string   `json:"account_type"`
 	PollTPSAuth         *bool     `json:"poll_tps_auth"`
+	SubToken            *string   `json:"sub_token"`
+	SubExportPath       *string   `json:"sub_export_path"`
 }
 
 func validateCIDRList(field string, list []string) ([]string, error) {
@@ -222,6 +231,30 @@ func (m *Manager) UpdateConfig(u ConfigUpdate) error {
 		if u.PollTPSAuth != nil {
 			cfg.PollTPSAuth = *u.PollTPSAuth
 		}
+		if u.SubToken != nil {
+			cfg.SubToken = strings.TrimSpace(*u.SubToken)
+		}
+		if u.SubExportPath != nil {
+			cfg.SubExportPath = strings.TrimSpace(*u.SubExportPath)
+		}
 	})
-	return m.conf.Save()
+	if err := m.conf.Save(); err != nil {
+		return err
+	}
+	if u.SocksListen != nil {
+		m.mu.Lock()
+		running := m.proxy != nil
+		m.mu.Unlock()
+		if running {
+			if err := m.StartProxy(); err != nil {
+				log.Printf("rebind proxy after socks_listen update failed: %v", err)
+			}
+		}
+	}
+	if m.conf.Snapshot().SubExportPath != "" {
+		if err := m.ExportSubscriptionFile(context.Background()); err != nil {
+			log.Printf("export subscription file failed: %v", err)
+		}
+	}
+	return nil
 }

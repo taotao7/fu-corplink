@@ -2,6 +2,7 @@ package vpnmgr
 
 import (
 	"context"
+	"log"
 	"sort"
 	"sync"
 	"time"
@@ -92,15 +93,17 @@ type Manager struct {
 	conf   *corplink.Config
 	client *corplink.Client
 
-	mu         sync.Mutex
-	state      ConnState
-	lastErr    string
-	device     *corplink.NetstackDevice
-	proxy      *corplink.MixedProxy
-	since      time.Time
-	curID      int
-	curName    string
-	curAddress string
+	mu              sync.Mutex
+	state           ConnState
+	lastErr         string
+	device          *corplink.NetstackDevice
+	proxy           *corplink.MixedProxy
+	proxyListenAddr string
+	connGen         uint64
+	since           time.Time
+	curID           int
+	curName         string
+	curAddress      string
 
 	// traffic sampling
 	lastSampleTime time.Time
@@ -141,12 +144,47 @@ type Manager struct {
 	// tunnel that is dead enough to time out every connection.
 	dialAt time.Time
 
-	serverCache []Server
-	cacheMu     sync.Mutex
+	// handshakeMu serializes Client /vpn/ping + /vpn/conn handshakes across
+	// primary refreshes and secondary per-node builds so concurrent Bowel
+	// probes never race on cookies, vpn-token, or TOTP codes.
+	handshakeMu sync.Mutex
+
+	// autoConnMu + autoConnFlight serialize on-demand primary auto-connect when
+	// proxied requests arrive in StateLoggedIn before manual Web UI connect.
+	autoConnMu     sync.Mutex
+	autoConnFlight *autoConnectFlight
+
+	// nodePoolMu guards the idle-expiring per-node secondary tunnel cache and
+	// per-node singleflight builds. Never held during network I/O.
+	nodePoolMu     sync.Mutex
+	nodeTunnels    map[int]*nodeTunnelEntry
+	nodeFlights    map[int]*nodeTunnelFlight
+	janitorStarted bool
+
+	serverCache  []Server
+	vpnInfoCache []corplink.VPNInfo
+	vpnInfoAt    time.Time
+	cacheMu      sync.Mutex
 
 	admin *adminAuth
 
+	// bgCtx lives until Shutdown() and cancels secondary pool maintenance and
+	// retiring-tunnel drain goroutines cleanly. bgMu + bgStopped + bgWG prevent
+	// spawning new background goroutines once Shutdown begins and ensure all
+	// existing ones exit before Shutdown returns (zero goroutine leaks).
+	bgCtx     context.Context
+	bgCancel  context.CancelFunc
+	bgMu      sync.Mutex
+	bgStopped bool
+	bgWG      sync.WaitGroup
+
 	cancelLoops context.CancelFunc
+
+	// test hooks (nil in production)
+	buildSecondaryFn  func(ctx context.Context, nodeID int) (nodeTunnelDev, corplink.VPNInfo, string, error)
+	reportSecondaryFn func(ctx context.Context, node corplink.VPNInfo, address, mode string, disconnect bool) error
+	primaryOverride   nodeTunnelDev
+	autoConnectFn     func(ctx context.Context) error
 }
 
 // New builds a Manager around a loaded config.
@@ -155,13 +193,18 @@ func New(conf *corplink.Config) (*Manager, error) {
 	if err != nil {
 		return nil, err
 	}
+	bgCtx, bgCancel := context.WithCancel(context.Background())
 	m := &Manager{
-		conf:   conf,
-		client: client,
-		state:  StateLoggedOut,
-		admin:  newAdminAuth(conf),
+		conf:        conf,
+		client:      client,
+		state:       StateLoggedOut,
+		admin:       newAdminAuth(conf),
+		nodeTunnels: make(map[int]*nodeTunnelEntry),
+		nodeFlights: make(map[int]*nodeTunnelFlight),
+		bgCtx:       bgCtx,
+		bgCancel:    bgCancel,
 	}
-	if conf.Server != "" {
+	if conf.Snapshot().Server != "" {
 		// a persisted session may already be logged in; the first servers/state
 		// call will downgrade to logged_out if the session is stale.
 		m.state = StateLoggedIn
@@ -178,12 +221,16 @@ func (m *Manager) Config() *corplink.Config { return m.conf }
 // Admin returns the admin auth gate.
 func (m *Manager) Admin() *adminAuth { return m.admin }
 
-// SetLoggedIn marks the session logged in (called after a successful login).
+// SetLoggedIn marks the session logged in (called after a successful login) and
+// ensures the always-on proxy listener is running.
 func (m *Manager) SetLoggedIn() {
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	if m.state == StateLoggedOut {
 		m.state = StateLoggedIn
+	}
+	m.mu.Unlock()
+	if err := m.StartProxy(); err != nil {
+		log.Printf("always-on proxy start after login failed: %v", err)
 	}
 }
 
@@ -256,8 +303,85 @@ func (m *Manager) Servers(ctx context.Context, probe bool) ([]Server, error) {
 	})
 	m.cacheMu.Lock()
 	m.serverCache = out
+	m.vpnInfoCache = append([]corplink.VPNInfo(nil), vpns...)
+	m.vpnInfoAt = time.Now()
 	m.cacheMu.Unlock()
+	m.exportSubBestEffort(out)
 	return out, nil
+}
+
+// CachedServers returns a copy of the most recently fetched server list.
+func (m *Manager) CachedServers() []Server {
+	m.cacheMu.Lock()
+	defer m.cacheMu.Unlock()
+	return append([]Server(nil), m.serverCache...)
+}
+
+// ListServersForSub returns the CorpLink node list for /api/sub. When logged
+// in it queries ListVPN without latency probing (updating the cache while
+// preserving previously probed latencies for the Web UI), falling back to the
+// cached server list if upstream briefly blips. When logged out it returns nil.
+func (m *Manager) ListServersForSub(ctx context.Context) []Server {
+	snap := m.conf.Snapshot()
+	m.mu.Lock()
+	st := m.state
+	m.mu.Unlock()
+	if st == StateLoggedOut || snap.Server == "" {
+		return nil
+	}
+
+	lctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	vpns, err := m.client.ListVPN(lctx)
+	if err != nil {
+		if corplink.IsLoggedOut(err) {
+			m.setState(StateLoggedOut, err.Error())
+			m.clearServerCache()
+			return nil
+		}
+		return m.CachedServers()
+	}
+
+	// Preserve any previously probed LatencyMS so subscription refreshes don't
+	// wipe latency badges in the Web UI cache.
+	m.cacheMu.Lock()
+	prevLatency := make(map[int]int64, len(m.serverCache))
+	for _, s := range m.serverCache {
+		if s.LatencyMS != 0 {
+			prevLatency[s.ID] = s.LatencyMS
+		}
+	}
+	pinned := snap.VPNServerID
+	pinnedName := snap.VPNServerName
+	out := make([]Server, 0, len(vpns))
+	for _, v := range vpns {
+		sel := v.ID == pinned
+		if pinnedName != "" && (v.EnName == pinnedName || v.Name == pinnedName) {
+			sel = true
+		}
+		out = append(out, Server{
+			ID:           v.ID,
+			Name:         v.Name,
+			EnName:       v.EnName,
+			IP:           v.IP,
+			LatencyMS:    prevLatency[v.ID],
+			ProtocolMode: v.ProtocolMode,
+			Selected:     sel,
+		})
+	}
+	m.serverCache = out
+	m.vpnInfoCache = append([]corplink.VPNInfo(nil), vpns...)
+	m.vpnInfoAt = time.Now()
+	m.cacheMu.Unlock()
+	return out
+}
+
+func (m *Manager) clearServerCache() {
+	m.cacheMu.Lock()
+	m.serverCache = nil
+	m.vpnInfoCache = nil
+	m.vpnInfoAt = time.Time{}
+	m.cacheMu.Unlock()
 }
 
 func sortKey(latency int64) int64 {

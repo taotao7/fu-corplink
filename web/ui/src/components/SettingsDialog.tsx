@@ -28,6 +28,7 @@ export function SettingsDialog({
   const [allowRoutes, setAllowRoutes] = useState("");
   const [disallowRoutes, setDisallowRoutes] = useState("");
   const [saving, setSaving] = useState(false);
+  const [copiedSub, setCopiedSub] = useState(false);
   const [err, setErr] = useState("");
 
   useEffect(() => {
@@ -67,12 +68,30 @@ export function SettingsDialog({
         upstream_proxy: cfg.upstream_proxy,
         account_type: cfg.account_type,
         poll_tps_auth: cfg.poll_tps_auth,
+        sub_token: cfg.sub_token,
       });
       onClose();
     } catch (e) {
       setErr(e instanceof ApiError ? e.message : "保存配置失败");
     } finally {
       setSaving(false);
+    }
+  }
+
+  const subUrl = cfg
+    ? `${window.location.origin}/api/sub${
+        cfg.sub_token ? `?token=${encodeURIComponent(cfg.sub_token)}` : ""
+      }`
+    : "";
+
+  async function copySubUrl() {
+    if (!subUrl) return;
+    try {
+      await navigator.clipboard.writeText(subUrl);
+      setCopiedSub(true);
+      window.setTimeout(() => setCopiedSub(false), 1500);
+    } catch {
+      // ignore clipboard denial in insecure contexts
     }
   }
 
@@ -189,6 +208,34 @@ export function SettingsDialog({
               />
               SSO 自动轮询确认 (poll_tps_auth)
             </label>
+          </div>
+
+          <div className="space-y-2 rounded-xl border border-cream-300 bg-cream-100/60 p-3">
+            <span className="block text-sm font-medium text-ink-muted">
+              Bowel / Mihomo 节点订阅
+            </span>
+            <div className="flex items-center gap-2">
+              <input
+                type="text"
+                readOnly
+                value={subUrl}
+                onFocus={(e) => e.currentTarget.select()}
+                className="min-w-0 flex-1 rounded-xl border border-cream-400 bg-cream-50 px-3 py-2 font-mono text-xs text-ink outline-none"
+              />
+              <Button variant="secondary" type="button" onClick={copySubUrl}>
+                {copiedSub ? "已复制" : "复制"}
+              </Button>
+            </div>
+            <Input
+              label="订阅令牌 (sub_token)"
+              value={cfg.sub_token ?? ""}
+              onChange={(e) => setCfg({ ...cfg, sub_token: e.target.value })}
+              placeholder={
+                cfg.admin_auth_enabled
+                  ? "已开启管理员鉴权，请设置令牌供 ?token= 拉取订阅"
+                  : "可选；开启管理员鉴权时用于 ?token= 访问 /api/sub"
+              }
+            />
           </div>
 
           {err && <p className="text-sm text-rust">{err}</p>}
