@@ -489,7 +489,7 @@ cd web && go build ./... && go test ./... && go vet ./...
 # 勿夹带 config.json / *cookies.json / 登录态等敏感信息（已在 .gitignore）
 ```
 
-更详细的开发流程、目录说明和协议实现参考见 [CLAUDE.md](CLAUDE.md)。
+更详细的开发流程、目录说明和协议实现参考见 [AGENTS.md](AGENTS.md)。
 
 ---
 
