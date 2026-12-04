@@ -282,7 +282,6 @@ func (t *TcpBind) StopReconnect() {
 
 func (t *TcpBind) Close() error {
 	t.closedAtomic.Store(true)
-	t.noReconnect.Store(true)
 	var err error
 	t.tcpConnMap.Range(func(endpoint string, v *tcpConnState) bool {
 		if e := v.conn.Close(); e != nil {

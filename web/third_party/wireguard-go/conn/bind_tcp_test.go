@@ -190,3 +190,48 @@ func TestTcpBindStopReconnectPreventsRedialAfterEOF(t *testing.T) {
 		t.Fatalf("accepts = %d after Close, want 2", got)
 	}
 }
+
+// Regression test matching wireguard-go's Device.BindUpdate(), which calls
+// bind.Close() before bind.Open(port) during interface bring-up.
+func TestTcpBindCloseThenOpenAllowsSend(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer ln.Close()
+
+	accepted := make(chan net.Conn, 2)
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			accepted <- c
+		}
+	}()
+
+	bind := NewTCPBind().(*TcpBind)
+	// Simulate Device.BindUpdate(): Close() before Open().
+	if err := bind.Close(); err != nil {
+		t.Fatalf("initial Close: %v", err)
+	}
+	if _, _, err := bind.Open(0); err != nil {
+		t.Fatalf("Open after Close: %v", err)
+	}
+	defer bind.Close()
+
+	ep, err := bind.ParseEndpoint(ln.Addr().String())
+	if err != nil {
+		t.Fatalf("ParseEndpoint: %v", err)
+	}
+	if err := bind.Send([][]byte{[]byte("handshake-init")}, ep); err != nil {
+		t.Fatalf("Send after Close->Open failed: %v", err)
+	}
+	select {
+	case c := <-accepted:
+		_ = c.Close()
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for TCP accept after Close->Open")
+	}
+}
