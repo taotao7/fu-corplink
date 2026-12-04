@@ -11,11 +11,13 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"net/url"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -49,8 +51,9 @@ func TestParseProxyNodeUsername(t *testing.T) {
 }
 
 type recordingNodeRouter struct {
-	mu      sync.Mutex
-	lookups []struct {
+	mu        sync.Mutex
+	primaryID int
+	lookups   []struct {
 		nodeID int
 		host   string
 	}
@@ -60,6 +63,13 @@ type recordingNodeRouter struct {
 	}
 	resolveIP string
 	onConn    func(nodeID int, addr string, serverConn net.Conn)
+}
+
+func (r *recordingNodeRouter) IsPrimaryNode(nodeID int) bool {
+	r.mu.Lock()
+	pid := r.primaryID
+	r.mu.Unlock()
+	return nodeID == 0 || (pid != 0 && nodeID == pid)
 }
 
 func (r *recordingNodeRouter) LookupHostForNode(ctx context.Context, nodeID int, host string) ([]string, error) {
@@ -532,5 +542,169 @@ func TestClientFetchPeerInfoForNodePreservesPrimaryVPNBase(t *testing.T) {
 	}
 	if len(tr2.connTokens) != 1 || tr2.connTokens[0] != "tok-node-2" {
 		t.Fatalf("node2 jwt-tokens = %v, want [tok-node-2]", tr2.connTokens)
+	}
+}
+
+type funcResolver func(ctx context.Context, host string) ([]string, error)
+
+func (f funcResolver) LookupHost(ctx context.Context, host string) ([]string, error) {
+	return f(ctx, host)
+}
+
+type tcpAddrConn struct {
+	net.Conn
+	remote *net.TCPAddr
+}
+
+func (c tcpAddrConn) RemoteAddr() net.Addr { return c.remote }
+
+// Named primary node (e.g. "corplink-node-2840" when 2840 is the connected
+// primary node) must share the primary hot path: fast 8s attempt timeout,
+// RefreshKick on dead-window timeout, recentDial tracking, and shared nodeID=0
+// DNS cache.
+func TestNamedPrimaryNodeUsesHotPath(t *testing.T) {
+	setDialTimeouts(t, time.Second, 50*time.Millisecond)
+	prevRouterTimeout := proxyRouterAttemptTimeout
+	proxyRouterAttemptTimeout = 5 * time.Second
+	t.Cleanup(func() { proxyRouterAttemptTimeout = prevRouterTimeout })
+
+	router := &recordingNodeRouter{primaryID: 2840}
+	var primaryDials, primaryLookups atomic.Int32
+	primaryDialer := dialerFunc(func(ctx context.Context, network, addr string) (net.Conn, error) {
+		primaryDials.Add(1)
+		c1, c2 := net.Pipe()
+		go func() { _ = c2.Close() }()
+		return tcpAddrConn{
+			Conn:   c1,
+			remote: &net.TCPAddr{IP: net.ParseIP("172.16.2.206"), Port: 443},
+		}, nil
+	})
+	primaryResolver := funcResolver(func(ctx context.Context, host string) ([]string, error) {
+		primaryLookups.Add(1)
+		return []string{"172.16.2.206"}, nil
+	})
+
+	p := NewMixedProxyWithRouter(router, nil)
+	p.SetTunnel(primaryDialer, primaryResolver)
+	kick := p.RefreshKick()
+
+	// 1. Named primary node 2840 hits primary hot path (not router), records
+	//    recentDials, and populates shared nodeID=0 DNS cache.
+	c1, err := p.dialContextForNode(context.Background(), 2840, "tcp", "tagflow.jinguobyte.com", "443")
+	if err != nil {
+		t.Fatalf("dial node 2840: %v", err)
+	}
+	c1.Close()
+
+	if primaryDials.Load() != 1 || primaryLookups.Load() != 1 {
+		t.Fatalf("expected 1 primary dial & 1 lookup, got dials=%d lookups=%d", primaryDials.Load(), primaryLookups.Load())
+	}
+	if len(router.dials) != 0 || len(router.lookups) != 0 {
+		t.Fatalf("named primary node should use hot path, not router: dials=%+v lookups=%+v", router.dials, router.lookups)
+	}
+	if recent := p.RecentDialAddrs(4); len(recent) == 0 {
+		t.Fatalf("expected named primary dial to record recentDials")
+	}
+
+	// 2. Subsequent nodeID=0 dial reuses the shared DNS cache (0 extra lookups).
+	c2, err := p.dialContextForNode(context.Background(), 0, "tcp", "tagflow.jinguobyte.com", "443")
+	if err != nil {
+		t.Fatalf("dial node 0: %v", err)
+	}
+	c2.Close()
+	if primaryLookups.Load() != 1 {
+		t.Fatalf("expected shared primary DNS cache hit (1 lookup total), got %d", primaryLookups.Load())
+	}
+
+	// 3. Dead-window timeout on named primary node 2840 must use the short
+	//    primary attempt timeout (50ms, not 5s router timeout), kick refresher,
+	//    and succeed after swap.
+	var deadCalls, liveCalls atomic.Int32
+	p.SetTunnel(hangDialer(&deadCalls), primaryResolver)
+	go func() {
+		<-kick
+		p.SetTunnel(pipeDialer(&liveCalls), primaryResolver)
+	}()
+
+	start := time.Now()
+	c3, err := p.dialContextForNode(context.Background(), 2840, "tcp", "tagflow.jinguobyte.com", "443")
+	if err != nil {
+		t.Fatalf("expected retry after kick swap to succeed: %v", err)
+	}
+	c3.Close()
+	if elapsed := time.Since(start); elapsed > 600*time.Millisecond {
+		t.Fatalf("named primary node took %s (expected fast primary timeout + kick)", elapsed)
+	}
+	if deadCalls.Load() < 1 || liveCalls.Load() != 1 {
+		t.Fatalf("expected deadCalls>=1 liveCalls=1, got dead=%d live=%d", deadCalls.Load(), liveCalls.Load())
+	}
+}
+
+func TestNetstackSequentialDNSLookup(t *testing.T) {
+	prev := dnsPerServerTimeout
+	dnsPerServerTimeout = 60 * time.Millisecond
+	t.Cleanup(func() { dnsPerServerTimeout = prev })
+
+	t.Run("returns immediately on dns[0] without touching dns[1]", func(t *testing.T) {
+		var queried []string
+		dev := &NetstackDevice{
+			dns: []netip.Addr{netip.MustParseAddr("223.5.5.5"), netip.MustParseAddr("8.8.8.8")},
+			lookupServerFn: func(ctx context.Context, host string, server netip.Addr, timeout time.Duration) ([]string, error) {
+				queried = append(queried, server.String())
+				if server.String() == "223.5.5.5" {
+					return []string{"172.16.2.206"}, nil
+				}
+				return nil, context.DeadlineExceeded
+			},
+		}
+		ips, err := dev.LookupHost(context.Background(), "tagflow.jinguobyte.com")
+		if err != nil || len(ips) != 1 || ips[0] != "172.16.2.206" {
+			t.Fatalf("LookupHost: ips=%v err=%v", ips, err)
+		}
+		if len(queried) != 1 || queried[0] != "223.5.5.5" {
+			t.Fatalf("expected only dns[0] queried, got %v", queried)
+		}
+	})
+
+	t.Run("falls back sequentially to dns[1] if dns[0] times out", func(t *testing.T) {
+		var queried []string
+		dev := &NetstackDevice{
+			dns: []netip.Addr{netip.MustParseAddr("223.5.5.5"), netip.MustParseAddr("10.0.0.53")},
+			lookupServerFn: func(ctx context.Context, host string, server netip.Addr, timeout time.Duration) ([]string, error) {
+				queried = append(queried, server.String())
+				if server.String() == "223.5.5.5" {
+					<-ctx.Done()
+					return nil, ctx.Err()
+				}
+				return []string{"10.88.1.9"}, nil
+			},
+		}
+		ips, err := dev.LookupHost(context.Background(), "py-rule-engine.int-ack-prod.financifyx.com")
+		if err != nil || len(ips) != 1 || ips[0] != "10.88.1.9" {
+			t.Fatalf("LookupHost fallback: ips=%v err=%v", ips, err)
+		}
+		if len(queried) != 2 || queried[0] != "223.5.5.5" || queried[1] != "10.0.0.53" {
+			t.Fatalf("expected sequential [223.5.5.5 10.0.0.53], got %v", queried)
+		}
+	})
+}
+
+func TestCombineDNSOmitsGoogleBackupWhenPrimaryValid(t *testing.T) {
+	cases := []struct {
+		primary string
+		backup  string
+		want    string
+	}{
+		{"223.5.5.5", "8.8.8.8", "223.5.5.5"},
+		{"223.5.5.5", "8.8.8.8,8.8.4.4", "223.5.5.5"},
+		{"10.0.0.53", "8.8.8.8,10.0.0.54", "10.0.0.53,10.0.0.54"},
+		{"", "8.8.8.8", "8.8.8.8"},
+		{"8.8.8.8", "8.8.4.4", "8.8.8.8,8.8.4.4"},
+		{"10.0.0.53", "2001:db8::53", "10.0.0.53,2001:db8::53"},
+	}
+	for _, c := range cases {
+		if got := combineDNS(c.primary, c.backup); got != c.want {
+			t.Errorf("combineDNS(%q, %q) = %q, want %q", c.primary, c.backup, got, c.want)
+		}
 	}
 }

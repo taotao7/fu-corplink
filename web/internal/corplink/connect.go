@@ -36,6 +36,20 @@ func (c *Client) BuildWgConfContext(ctx context.Context, node VPNInfo, info *res
 	return c.BuildWgConfWithResolver(ctx, node, info, defaultHostLookup)
 }
 
+// BuildWgConfWithKey is like BuildWgConfContext but overrides the WireGuard
+// keypair with a per-tunnel ephemeral (pubKey, privKey) pair when non-empty.
+func (c *Client) BuildWgConfWithKey(ctx context.Context, node VPNInfo, info *respWgInfo, pubKey, privKey string) (*WgConf, error) {
+	wgConf, err := c.BuildWgConfWithResolver(ctx, node, info, defaultHostLookup)
+	if err != nil {
+		return nil, err
+	}
+	if pubKey != "" && privKey != "" {
+		wgConf.PublicKey = pubKey
+		wgConf.PrivateKey = privKey
+	}
+	return wgConf, nil
+}
+
 // BuildWgConfWithResolver is BuildWgConf with an explicit context and host
 // resolver (used so unit tests can verify domain routes deterministically).
 func (c *Client) BuildWgConfWithResolver(
@@ -311,21 +325,54 @@ func carvePeerIPs(allowed, peerIPs []string) []string {
 }
 
 func combineDNS(primary, backup string) string {
-	var parts []string
+	var primaryParts []string
 	seen := map[string]struct{}{}
-	for _, raw := range []string{primary, backup} {
-		for _, tok := range strings.FieldsFunc(raw, func(r rune) bool { return r == ',' || r == ' ' }) {
-			s := strings.TrimSpace(tok)
-			if s == "" {
-				continue
-			}
-			if _, dup := seen[s]; !dup {
-				seen[s] = struct{}{}
-				parts = append(parts, s)
-			}
+	hasNonGooglePrimary := false
+	for _, tok := range strings.FieldsFunc(primary, func(r rune) bool { return r == ',' || r == ' ' }) {
+		s := strings.TrimSpace(tok)
+		if s == "" {
+			continue
+		}
+		if _, dup := seen[s]; dup {
+			continue
+		}
+		seen[s] = struct{}{}
+		primaryParts = append(primaryParts, s)
+		if addr, err := netip.ParseAddr(s); err == nil && !isGooglePublicDNS(addr.Unmap()) {
+			hasNonGooglePrimary = true
 		}
 	}
+
+	parts := append([]string(nil), primaryParts...)
+	for _, tok := range strings.FieldsFunc(backup, func(r rune) bool { return r == ',' || r == ' ' }) {
+		s := strings.TrimSpace(tok)
+		if s == "" {
+			continue
+		}
+		if _, dup := seen[s]; dup {
+			continue
+		}
+		// Omit GFW-blackholed Google Public DNS backup servers (8.8.8.8 / 8.8.4.4)
+		// when primary VPNDNS already provides a valid non-Google server (e.g.
+		// 223.5.5.5 or corporate private DNS).
+		if hasNonGooglePrimary {
+			if addr, err := netip.ParseAddr(s); err == nil && isGooglePublicDNS(addr.Unmap()) {
+				continue
+			}
+		}
+		seen[s] = struct{}{}
+		parts = append(parts, s)
+	}
 	return strings.Join(parts, ",")
+}
+
+func isGooglePublicDNS(addr netip.Addr) bool {
+	switch addr.String() {
+	case "8.8.8.8", "8.8.4.4", "2001:4860:4860::8888", "2001:4860:4860::8844":
+		return true
+	default:
+		return false
+	}
 }
 
 // SelectVPN chooses a node from vpns given the configured pinning and strategy,

@@ -5,6 +5,7 @@ import (
 	"io"
 	"net"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -96,5 +97,96 @@ func TestTcpBindSetDialer(t *testing.T) {
 	bind.SetDialer(nil)
 	if bind.dial == nil {
 		t.Fatal("dial should fall back to directTCPDial after nil, not stay nil")
+	}
+}
+
+func TestTcpBindStopReconnectPreventsRedialAfterEOF(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer ln.Close()
+
+	var accepts atomic.Int32
+	connCh := make(chan net.Conn, 8)
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			accepts.Add(1)
+			connCh <- c
+		}
+	}()
+
+	bind := NewTCPBind().(*TcpBind)
+	if _, _, err := bind.Open(0); err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer bind.Close()
+
+	ep, err := bind.ParseEndpoint(ln.Addr().String())
+	if err != nil {
+		t.Fatalf("ParseEndpoint: %v", err)
+	}
+
+	// First send dials connection #1.
+	if err := bind.Send([][]byte{[]byte("hello")}, ep); err != nil {
+		t.Fatalf("Send #1: %v", err)
+	}
+	var c1 net.Conn
+	select {
+	case c1 = <-connCh:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for accept #1")
+	}
+	if got := accepts.Load(); got != 1 {
+		t.Fatalf("accepts = %d, want 1", got)
+	}
+
+	// Disable reconnect, then simulate gateway EOF closing connection #1.
+	bind.SetReconnectAllowed(false)
+	_ = c1.Close()
+
+	// Wait for handleConn to remove the closed socket from tcpConnMap.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, ok := bind.tcpConnMap.Load(ep.DstToString()); !ok {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// Sending while reconnect is disabled must fail without redialing.
+	if err := bind.Send([][]byte{[]byte("should-not-redial")}, ep); err == nil {
+		t.Fatalf("expected Send to fail when reconnect is disabled after EOF")
+	}
+	if got := accepts.Load(); got != 1 {
+		t.Fatalf("accepts = %d after disabled reconnect, want 1 (must not redial)", got)
+	}
+
+	// Re-enabling reconnect (e.g. if replacement build failed) restores dialing.
+	bind.SetReconnectAllowed(true)
+	if err := bind.Send([][]byte{[]byte("redial-ok")}, ep); err != nil {
+		t.Fatalf("Send after re-enable: %v", err)
+	}
+	select {
+	case c2 := <-connCh:
+		_ = c2.Close()
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for accept #2")
+	}
+	if got := accepts.Load(); got != 2 {
+		t.Fatalf("accepts = %d, want 2", got)
+	}
+
+	// After Close(), Send must never dial again.
+	_ = bind.Close()
+	if err := bind.Send([][]byte{[]byte("after-close")}, ep); err == nil {
+		t.Fatalf("expected Send to fail after Close")
+	}
+	if got := accepts.Load(); got != 2 {
+		t.Fatalf("accepts = %d after Close, want 2", got)
 	}
 }

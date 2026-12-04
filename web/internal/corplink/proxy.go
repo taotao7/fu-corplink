@@ -78,8 +78,11 @@ const NodeUsernamePrefix = "corplink-node-"
 
 // NodeRouter optionally dispatches dials and in-tunnel DNS lookups by CorpLink
 // VPN node ID. nodeID == 0 selects the primary/default tunnel; non-zero selects
-// a specific CorpLink node.
+// a specific CorpLink node. IsPrimaryNode reports whether nodeID is currently
+// served by the primary hot tunnel (so named primary nodes share the 8s hot
+// path, RefreshKick, recent-dial probe list, and primary DNS cache).
 type NodeRouter interface {
+	IsPrimaryNode(nodeID int) bool
 	DialForNode(ctx context.Context, nodeID int, network, addr string) (net.Conn, error)
 	LookupHostForNode(ctx context.Context, nodeID int, host string) ([]string, error)
 }
@@ -384,6 +387,19 @@ func (p *MixedProxy) tunnelAndRouter() (Dialer, Resolver, NodeRouter) {
 	return p.dialer, p.resolver, p.router
 }
 
+func (p *MixedProxy) currentRouter() NodeRouter {
+	p.tunMu.RLock()
+	defer p.tunMu.RUnlock()
+	return p.router
+}
+
+func (p *MixedProxy) isPrimaryNode(nodeID int, router NodeRouter) bool {
+	if nodeID == 0 {
+		return true
+	}
+	return router != nil && router.IsPrimaryNode(nodeID)
+}
+
 // ListenAndServe binds listenAddr and serves until Close is called.
 func (p *MixedProxy) ListenAndServe(listenAddr string) error {
 	ln, err := net.Listen("tcp", listenAddr)
@@ -577,9 +593,9 @@ func (p *MixedProxy) dialContextForNode(ctx context.Context, nodeID int, network
 
 	var lastErr error
 	for {
-		conn, err := p.dialOnceForNode(ctx, nodeID, network, host, port)
+		conn, usedPrimary, err := p.dialOnceForNode(ctx, nodeID, network, host, port)
 		if err == nil {
-			if nodeID == 0 {
+			if usedPrimary || p.isPrimaryNode(nodeID, p.currentRouter()) {
 				// Record the destination IP as live demand for refresh probing. For
 				// hostname dials the conn's remote addr carries the resolved IP.
 				if net.ParseIP(host) != nil {
@@ -608,7 +624,7 @@ func (p *MixedProxy) dialContextForNode(ctx context.Context, nodeID int, network
 		// signature of a dead-window primary tunnel: tell the refresher to rotate
 		// now rather than letting this request burn its whole budget waiting for
 		// the periodic timer. Secondary node timeouts are handled by NodeRouter.
-		if nodeID == 0 && p.hostWasLive(host) {
+		if (usedPrimary || p.isPrimaryNode(nodeID, p.currentRouter())) && p.hostWasLive(host) {
 			p.kickRefresh()
 		}
 		lastErr = err
@@ -621,57 +637,68 @@ func (p *MixedProxy) dialContextForNode(ctx context.Context, nodeID int, network
 }
 
 // dialOnceForNode performs a single dial attempt (in-tunnel DNS + connect)
-// against the primary tunnel or NodeRouter.
-func (p *MixedProxy) dialOnceForNode(ctx context.Context, nodeID int, network, host, port string) (net.Conn, error) {
+// against the primary tunnel or NodeRouter, returning whether the primary hot
+// path was used.
+func (p *MixedProxy) dialOnceForNode(ctx context.Context, nodeID int, network, host, port string) (net.Conn, bool, error) {
 	// Snapshot the active tunnel per attempt so a mid-request refresh swap is
 	// picked up by the next attempt.
 	dialer, resolver, router := p.tunnelAndRouter()
+	primary := p.isPrimaryNode(nodeID, router)
 
-	// Hot path for primary tunnel (nodeID == 0) when already connected.
-	if nodeID == 0 && dialer != nil {
+	// Hot path for primary tunnel (nodeID == 0 OR named node matching active
+	// primary nodeID): 8s attempt timeout, shared nodeID=0 DNS cache,
+	// MarkDialActivity, RefreshKick, and recentDial recording.
+	if primary && dialer != nil {
 		if m, ok := dialer.(dialActivityMarker); ok {
 			m.MarkDialActivity()
 		}
 		actx, cancel := context.WithTimeout(ctx, proxyDialAttemptTimeout)
 		defer cancel()
-		return p.dialWithPair(actx, 0, dialer, resolver, network, host, port)
+		conn, err := p.dialWithPair(actx, 0, dialer, resolver, network, host, port)
+		return conn, true, err
 	}
 
-	// Routed path: explicit nodeID != 0, or nodeID == 0 while not yet connected
-	// (serialized on-demand auto-connect inside NodeRouter).
+	// Routed path: secondary nodeID, or primary not yet connected (serialized
+	// on-demand auto-connect inside NodeRouter).
 	if router != nil {
 		actx, cancel := context.WithTimeout(ctx, proxyRouterAttemptTimeout)
 		defer cancel()
 		if net.ParseIP(host) != nil {
-			return router.DialForNode(actx, nodeID, network, net.JoinHostPort(host, port))
+			conn, err := router.DialForNode(actx, nodeID, network, net.JoinHostPort(host, port))
+			return conn, primary || router.IsPrimaryNode(nodeID), err
 		}
-		addrs, err := p.lookupHostForNode(actx, nodeID, routerResolver{router: router, nodeID: nodeID}, host)
+		dnsNodeID := nodeID
+		if primary {
+			dnsNodeID = 0
+		}
+		addrs, err := p.lookupHostForNode(actx, dnsNodeID, routerResolver{router: router, nodeID: nodeID}, host)
 		if err != nil {
-			return nil, err
+			return nil, primary || router.IsPrimaryNode(nodeID), err
 		}
 		var lastErr error
 		for _, addr := range addrs {
 			upstream, err := router.DialForNode(actx, nodeID, network, net.JoinHostPort(addr, port))
 			if err == nil {
-				return upstream, nil
+				return upstream, primary || router.IsPrimaryNode(nodeID), nil
 			}
 			lastErr = err
 		}
 		if lastErr != nil {
-			return nil, lastErr
+			return nil, primary || router.IsPrimaryNode(nodeID), lastErr
 		}
-		return nil, &net.DNSError{Err: "no addresses found", Name: host}
+		return nil, primary || router.IsPrimaryNode(nodeID), &net.DNSError{Err: "no addresses found", Name: host}
 	}
 
 	if dialer == nil {
-		return nil, errors.New("tunnel not connected")
+		return nil, primary, errors.New("tunnel not connected")
 	}
 	if m, ok := dialer.(dialActivityMarker); ok {
 		m.MarkDialActivity()
 	}
 	actx, cancel := context.WithTimeout(ctx, proxyDialAttemptTimeout)
 	defer cancel()
-	return p.dialWithPair(actx, nodeID, dialer, resolver, network, host, port)
+	conn, err := p.dialWithPair(actx, 0, dialer, resolver, network, host, port)
+	return conn, true, err
 }
 
 func (p *MixedProxy) dialWithPair(ctx context.Context, nodeID int, dialer Dialer, resolver Resolver, network, host, port string) (net.Conn, error) {

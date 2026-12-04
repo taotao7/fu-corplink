@@ -38,8 +38,8 @@ var (
 	forwardIdleTimeout = 2 * time.Minute
 	// forwardSwapWait bounds how long a stalled request waits for the refresher
 	// to swap in a fresh tunnel before retrying anyway. Must exceed one rotation
-	// period (18s) plus tunnel build time so a retry lands on a new generation.
-	forwardSwapWait = 30 * time.Second
+	// period (38s) plus tunnel build time so a retry lands on a new generation.
+	forwardSwapWait = 45 * time.Second
 )
 
 // forwardResumeAttempts caps consecutive zero-progress retries per request.
@@ -345,7 +345,7 @@ func (p *MixedProxy) handleForward(client net.Conn, br *bufio.Reader, req *http.
 			// relayed, or a recent successful dial to the host), so a
 			// perpetually-unreachable destination (e.g. OS connectivity
 			// probes leaking into the proxy) can't thrash the rotation cadence.
-			if nodeID == 0 {
+			if p.isPrimaryNode(nodeID, p.currentRouter()) {
 				if st.relayed+int64(len(st.pending)) > 0 || p.hostWasLive(hostnameOnly(host)) {
 					p.kickRefresh()
 				}

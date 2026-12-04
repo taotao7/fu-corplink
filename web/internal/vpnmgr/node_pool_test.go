@@ -20,14 +20,19 @@ import (
 )
 
 type fakeNodeDev struct {
-	name        string
-	activeConns atomic.Int64
-	dialCalls   atomic.Int32
-	lookupCalls atomic.Int32
-	closed      atomic.Bool
+	name            string
+	activeConns     atomic.Int64
+	dialCalls       atomic.Int32
+	lookupCalls     atomic.Int32
+	closed          atomic.Bool
+	reconnectDenied atomic.Bool
 
 	dialErr    error
 	resolveIPs []string
+}
+
+func (f *fakeNodeDev) SetReconnectAllowed(allowed bool) {
+	f.reconnectDenied.Store(!allowed)
 }
 
 func (f *fakeNodeDev) DialContext(ctx context.Context, network, addr string) (net.Conn, error) {
@@ -136,7 +141,9 @@ func TestNodeRouterDispatchesPrimaryAndSecondary(t *testing.T) {
 func TestNodeRouterDeduplicatesConcurrentBuildsForSameNode(t *testing.T) {
 	m := newTestManager(t, "https://ctrl.example.invalid")
 	m.mu.Lock()
-	m.state = StateLoggedIn
+	m.state = StateConnected
+	m.curID = 10
+	m.primaryOverride = &fakeNodeDev{name: "primary"}
 	m.mu.Unlock()
 
 	var builds sync.Map // nodeID -> *atomic.Int32
@@ -185,6 +192,8 @@ func TestBuildTunnelForNodeSerializesHandshakes(t *testing.T) {
 	var inFlight atomic.Int32
 	var maxConcurrent atomic.Int32
 	var connCount atomic.Int32
+	var keysMu sync.Mutex
+	var seenPubKeys []string
 
 	var srvURL string
 	var srvHost string
@@ -204,6 +213,13 @@ func TestBuildTunnelForNodeSerializesHandshakes(t *testing.T) {
 			http.SetCookie(w, &http.Cookie{Name: "vpn-token", Value: "tok-serialized", Path: "/"})
 			_, _ = w.Write([]byte(`{"code":0,"message":"ok"}`))
 		case "/vpn/conn":
+			var body struct {
+				PublicKey string `json:"public_key"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			keysMu.Lock()
+			seenPubKeys = append(seenPubKeys, body.PublicKey)
+			keysMu.Unlock()
 			cur := inFlight.Add(1)
 			for {
 				prev := maxConcurrent.Load()
@@ -228,6 +244,7 @@ func TestBuildTunnelForNodeSerializesHandshakes(t *testing.T) {
 	srvPort = uint16(p)
 
 	m := newTestManager(t, srvURL)
+	staticPub := m.Config().Snapshot().PublicKey
 
 	var wg sync.WaitGroup
 	for _, nid := range []int{101, 102, 103} {
@@ -245,6 +262,17 @@ func TestBuildTunnelForNodeSerializesHandshakes(t *testing.T) {
 	if maxConcurrent.Load() != 1 {
 		t.Fatalf("max concurrent /vpn/conn = %d, want 1 (must be serialized)", maxConcurrent.Load())
 	}
+	// Verify each build generated a distinct ephemeral X25519 public key.
+	uniq := map[string]struct{}{}
+	for _, pk := range seenPubKeys {
+		if pk == "" || pk == staticPub {
+			t.Fatalf("expected ephemeral pubkey distinct from static config pubkey, got %q", pk)
+		}
+		uniq[pk] = struct{}{}
+	}
+	if len(uniq) != 3 {
+		t.Fatalf("expected 3 distinct ephemeral pubkeys across 3 builds, got %d (%v)", len(uniq), seenPubKeys)
+	}
 }
 
 func TestSecondaryTunnelIdleTTLAndActiveConns(t *testing.T) {
@@ -260,6 +288,11 @@ func TestSecondaryTunnelIdleTTLAndActiveConns(t *testing.T) {
 	})
 
 	m := newTestManager(t, "https://ctrl.example.invalid")
+	m.mu.Lock()
+	m.state = StateConnected
+	m.curID = 10
+	m.primaryOverride = &fakeNodeDev{name: "primary"}
+	m.mu.Unlock()
 	dev := &fakeNodeDev{name: "node-30"}
 	dev.activeConns.Store(1)
 
@@ -319,16 +352,27 @@ func TestSecondaryTunnelProactiveRefreshAndTimeoutEviction(t *testing.T) {
 		})
 
 		m := newTestManager(t, "https://ctrl.example.invalid")
+		m.mu.Lock()
+		m.state = StateConnected
+		m.curID = 10
+		m.primaryOverride = &fakeNodeDev{name: "primary"}
+		m.mu.Unlock()
 		gen1 := &fakeNodeDev{name: "gen1"}
 		gen2 := &fakeNodeDev{name: "gen2"}
 		var builds atomic.Int32
+		var gen1ReconnectDeniedBeforeGen2 atomic.Bool
+		var disconnectReports atomic.Int32
 		m.buildSecondaryFn = func(ctx context.Context, nodeID int) (nodeTunnelDev, corplink.VPNInfo, string, error) {
 			if builds.Add(1) == 1 {
 				return gen1, corplink.VPNInfo{ID: nodeID}, "10.40.0.2/24", nil
 			}
+			gen1ReconnectDeniedBeforeGen2.Store(gen1.reconnectDenied.Load())
 			return gen2, corplink.VPNInfo{ID: nodeID}, "10.40.0.3/24", nil
 		}
 		m.reportSecondaryFn = func(ctx context.Context, node corplink.VPNInfo, address, mode string, disconnect bool) error {
+			if disconnect {
+				disconnectReports.Add(1)
+			}
 			return nil
 		}
 
@@ -348,6 +392,12 @@ func TestSecondaryTunnelProactiveRefreshAndTimeoutEviction(t *testing.T) {
 		}
 		if !gen1.closed.Load() {
 			t.Fatalf("expected old gen1 tunnel to be drained and closed")
+		}
+		if !gen1ReconnectDeniedBeforeGen2.Load() {
+			t.Fatalf("expected gen1 TCP reconnect disabled before building gen2")
+		}
+		if disconnectReports.Load() != 0 {
+			t.Fatalf("same-node secondary refresh must NOT send disconnect=true, got %d", disconnectReports.Load())
 		}
 
 		c2, err := m.DialForNode(context.Background(), 40, "tcp", "10.1.1.1:80")
@@ -370,6 +420,11 @@ func TestSecondaryTunnelProactiveRefreshAndTimeoutEviction(t *testing.T) {
 		})
 
 		m := newTestManager(t, "https://ctrl.example.invalid")
+		m.mu.Lock()
+		m.state = StateConnected
+		m.curID = 10
+		m.primaryOverride = &fakeNodeDev{name: "primary"}
+		m.mu.Unlock()
 		dead := &fakeNodeDev{name: "dead", dialErr: context.DeadlineExceeded}
 		live := &fakeNodeDev{name: "live"}
 		var builds atomic.Int32
@@ -431,7 +486,7 @@ func TestAlwaysOnProxyAndSerializedAutoConnect(t *testing.T) {
 	// Concurrent DialForNode(0) triggers serialized auto-connect exactly once.
 	primary := &fakeNodeDev{name: "auto-primary"}
 	var autoCalls atomic.Int32
-	m.autoConnectFn = func(ctx context.Context) error {
+	m.autoConnectFn = func(ctx context.Context, nodeID int) error {
 		autoCalls.Add(1)
 		time.Sleep(35 * time.Millisecond)
 		m.mu.Lock()
@@ -481,7 +536,7 @@ func TestAlwaysOnProxyAndSerializedAutoConnect(t *testing.T) {
 	m.mu.Lock()
 	m.primaryOverride = nil
 	m.mu.Unlock()
-	m.autoConnectFn = func(ctx context.Context) error { return ErrNeedOTP }
+	m.autoConnectFn = func(ctx context.Context, nodeID int) error { return ErrNeedOTP }
 	if _, err := m.DialForNode(context.Background(), 0, "tcp", "10.5.5.5:80"); !errors.Is(err, ErrNeedOTP) {
 		t.Fatalf("expected ErrNeedOTP, got %v", err)
 	}
@@ -571,7 +626,7 @@ func TestShutdownWaitsForInFlightAutoConnectAndPreventsProxyRebind(t *testing.T)
 	var autoFinished atomic.Bool
 	var startProxyErr error
 
-	m.autoConnectFn = func(ctx context.Context) error {
+	m.autoConnectFn = func(ctx context.Context, nodeID int) error {
 		close(started)
 		<-ctx.Done()
 		time.Sleep(25 * time.Millisecond)
@@ -610,5 +665,179 @@ func TestShutdownWaitsForInFlightAutoConnectAndPreventsProxyRebind(t *testing.T)
 		}
 	case <-time.After(time.Second):
 		t.Fatalf("DialForNode did not return after Shutdown")
+	}
+}
+
+// Regression tests for #19 item 1 and #20 item 2:
+//   - Named node dial in StateLoggedIn connects that node as primary (never an orphan secondary).
+//   - Named node dial while StateConnecting waits for primary connect and reuses primary if curID matches.
+//   - Any pre-existing secondary on curID (even with ActiveConns>0) is unconditionally retired without disconnect=true.
+func TestNamedNodeWhileLoggedInOrConnectingUsesPrimaryNoDuplicate(t *testing.T) {
+	t.Run("StateLoggedIn promotes requested nodeID to primary", func(t *testing.T) {
+		m := newTestManager(t, "https://ctrl.example.invalid")
+		primary := &fakeNodeDev{name: "primary-2840"}
+		var gotAutoNode atomic.Int32
+		var secBuilds atomic.Int32
+		m.autoConnectFn = func(ctx context.Context, nodeID int) error {
+			gotAutoNode.Store(int32(nodeID))
+			m.mu.Lock()
+			m.primaryOverride = primary
+			m.curID = nodeID
+			m.state = StateConnected
+			m.mu.Unlock()
+			return nil
+		}
+		m.buildSecondaryFn = func(ctx context.Context, nodeID int) (nodeTunnelDev, corplink.VPNInfo, string, error) {
+			secBuilds.Add(1)
+			return &fakeNodeDev{}, corplink.VPNInfo{ID: nodeID}, "10.1.1.2/24", nil
+		}
+
+		c, err := m.DialForNode(context.Background(), 2840, "tcp", "172.16.2.206:80")
+		if err != nil {
+			t.Fatalf("DialForNode(2840): %v", err)
+		}
+		c.Close()
+		if gotAutoNode.Load() != 2840 {
+			t.Fatalf("expected auto-connect with preferred nodeID 2840, got %d", gotAutoNode.Load())
+		}
+		if secBuilds.Load() != 0 {
+			t.Fatalf("must NOT spawn secondary tunnel when promoting node 2840 to primary, got %d builds", secBuilds.Load())
+		}
+		if !m.IsPrimaryNode(2840) {
+			t.Fatalf("IsPrimaryNode(2840) = false, want true")
+		}
+	})
+
+	t.Run("StateConnecting waits for primary and avoids duplicate secondary on same nodeID", func(t *testing.T) {
+		m := newTestManager(t, "https://ctrl.example.invalid")
+		primary := &fakeNodeDev{name: "primary-2840"}
+		var secBuilds atomic.Int32
+		m.buildSecondaryFn = func(ctx context.Context, nodeID int) (nodeTunnelDev, corplink.VPNInfo, string, error) {
+			secBuilds.Add(1)
+			return &fakeNodeDev{}, corplink.VPNInfo{ID: nodeID}, "10.1.1.2/24", nil
+		}
+
+		// Simulate an in-flight primary Connect to node 2840.
+		m.mu.Lock()
+		m.beginConnectingLocked()
+		m.mu.Unlock()
+
+		go func() {
+			time.Sleep(40 * time.Millisecond)
+			m.mu.Lock()
+			m.primaryOverride = primary
+			m.curID = 2840
+			m.state = StateConnected
+			m.finishConnectingLocked()
+			m.mu.Unlock()
+		}()
+
+		c, err := m.DialForNode(context.Background(), 2840, "tcp", "172.16.2.206:80")
+		if err != nil {
+			t.Fatalf("DialForNode(2840) during StateConnecting: %v", err)
+		}
+		c.Close()
+
+		if secBuilds.Load() != 0 {
+			t.Fatalf("expected 0 secondary builds when primary finishes on same nodeID, got %d", secBuilds.Load())
+		}
+		if primary.dialCalls.Load() != 1 {
+			t.Fatalf("expected dial routed to primary, got %d", primary.dialCalls.Load())
+		}
+	})
+
+	t.Run("sweepNodePool retires secondary matching primary curID without disconnect=true even with ActiveConns>0", func(t *testing.T) {
+		prevDrain := secondaryDrainAfter
+		secondaryDrainAfter = 10 * time.Millisecond
+		t.Cleanup(func() { secondaryDrainAfter = prevDrain })
+
+		m := newTestManager(t, "https://ctrl.example.invalid")
+		staleSec := &fakeNodeDev{name: "dup-2840"}
+		staleSec.activeConns.Store(1)
+
+		var disconnectReports atomic.Int32
+		m.reportSecondaryFn = func(ctx context.Context, node corplink.VPNInfo, address, mode string, disconnect bool) error {
+			if disconnect {
+				disconnectReports.Add(1)
+			}
+			return nil
+		}
+
+		m.mu.Lock()
+		m.state = StateConnected
+		m.curID = 2840
+		m.primaryOverride = &fakeNodeDev{name: "primary-2840"}
+		m.mu.Unlock()
+
+		m.nodePoolMu.Lock()
+		m.nodeTunnels[2840] = &nodeTunnelEntry{
+			nodeID:    2840,
+			node:      corplink.VPNInfo{ID: 2840},
+			dev:       staleSec,
+			address:   "10.1.1.145/24",
+			createdAt: time.Now().Add(-time.Minute),
+			lastUsed:  time.Now(),
+		}
+		m.nodePoolMu.Unlock()
+
+		m.sweepNodePool(context.Background())
+
+		m.nodePoolMu.Lock()
+		_, stillPresent := m.nodeTunnels[2840]
+		m.nodePoolMu.Unlock()
+		if stillPresent {
+			t.Fatalf("sweepNodePool failed to remove duplicate secondary entry for primary curID")
+		}
+		if !staleSec.reconnectDenied.Load() {
+			t.Fatalf("expected TCP reconnect disabled on retired duplicate secondary")
+		}
+		// Release active conn and ensure it drains & closes with 0 disconnect reports.
+		staleSec.activeConns.Store(0)
+		deadline := time.Now().Add(time.Second)
+		for !staleSec.closed.Load() && time.Now().Before(deadline) {
+			time.Sleep(10 * time.Millisecond)
+		}
+		if !staleSec.closed.Load() {
+			t.Fatalf("retired duplicate secondary was not closed after draining")
+		}
+		if disconnectReports.Load() != 0 {
+			t.Fatalf("retiring duplicate secondary for primary must NOT send disconnect=true, got %d", disconnectReports.Load())
+		}
+	})
+}
+
+// Regression test for #20 item 5: Shutdown (SIGTERM / container restart) must
+// NOT call /api/logout or wipe saved cookies even when Platform is feilian_v1.
+func TestShutdownPreservesSessionAndDoesNotLogout(t *testing.T) {
+	var logoutHits atomic.Int32
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/logout" {
+			logoutHits.Add(1)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"code":0}`))
+	}))
+	defer srv.Close()
+
+	confPath := filepath.Join(t.TempDir(), "config.json")
+	conf, err := corplink.LoadConfig(confPath)
+	if err != nil {
+		t.Fatalf("LoadConfig: %v", err)
+	}
+	conf.Mutate(func(c *corplink.Config) {
+		c.CompanyName = "acme"
+		c.Server = srv.URL
+		c.Platform = corplink.PlatformCorplinkV1
+		c.SocksListen = "127.0.0.1:0"
+	})
+	m, err := New(conf)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if err := m.Shutdown(context.Background()); err != nil {
+		t.Fatalf("Shutdown: %v", err)
+	}
+	if got := logoutHits.Load(); got != 0 {
+		t.Fatalf("Shutdown called /api/logout %d times (must be 0 to preserve login session on restart)", got)
 	}
 }

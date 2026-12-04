@@ -97,6 +97,18 @@ func CreateNetTUN(localAddresses, dnsServers []netip.Addr, mtu int) (tun.Device,
 	if tcpipErr != nil {
 		return nil, nil, fmt.Errorf("could not set TCP receive buffer range: %v", tcpipErr)
 	}
+	ccOpt := tcpip.CongestionControlOption("cubic")
+	if tcpipErr = dev.stack.SetTransportProtocolOption(tcp.ProtocolNumber, &ccOpt); tcpipErr != nil {
+		return nil, nil, fmt.Errorf("could not set TCP congestion control cubic: %v", tcpipErr)
+	}
+	modOpt := tcpip.TCPModerateReceiveBufferOption(true)
+	if tcpipErr = dev.stack.SetTransportProtocolOption(tcp.ProtocolNumber, &modOpt); tcpipErr != nil {
+		return nil, nil, fmt.Errorf("could not enable TCP receive buffer moderation: %v", tcpipErr)
+	}
+	recOpt := tcpip.TCPRecovery(tcpip.TCPRACKLossDetection)
+	if tcpipErr = dev.stack.SetTransportProtocolOption(tcp.ProtocolNumber, &recOpt); tcpipErr != nil {
+		return nil, nil, fmt.Errorf("could not enable TCP RACK loss detection: %v", tcpipErr)
+	}
 	dev.notifyHandle = dev.ep.AddNotify(dev)
 	tcpipErr = dev.stack.CreateNIC(1, dev.ep)
 	if tcpipErr != nil {
@@ -797,7 +809,16 @@ func skipToAnswer(p *dnsmessage.Parser, qtype dnsmessage.Type) error {
 	}
 }
 
+const (
+	defaultDNSAttempts = 3
+	defaultDNSTimeout  = 1500 * time.Millisecond
+)
+
 func (tnet *Net) tryOneName(ctx context.Context, name string, qtype dnsmessage.Type) (dnsmessage.Parser, string, error) {
+	return tnet.tryOneNameWithServers(ctx, name, qtype, tnet.dnsServers, defaultDNSAttempts, defaultDNSTimeout)
+}
+
+func (tnet *Net) tryOneNameWithServers(ctx context.Context, name string, qtype dnsmessage.Type, servers []netip.Addr, attempts int, timeout time.Duration) (dnsmessage.Parser, string, error) {
 	var lastErr error
 
 	n, err := dnsmessage.NewName(name)
@@ -810,9 +831,9 @@ func (tnet *Net) tryOneName(ctx context.Context, name string, qtype dnsmessage.T
 		Class: dnsmessage.ClassINET,
 	}
 
-	for i := 0; i < 2; i++ {
-		for _, server := range tnet.dnsServers {
-			p, h, err := tnet.exchange(ctx, server, q, time.Second*5)
+	for i := 0; i < attempts; i++ {
+		for _, server := range servers {
+			p, h, err := tnet.exchange(ctx, server, q, timeout)
 			if err != nil {
 				dnsErr := &net.DNSError{
 					Err:    err.Error(),
@@ -865,6 +886,18 @@ func (tnet *Net) tryOneName(ctx context.Context, name string, qtype dnsmessage.T
 }
 
 func (tnet *Net) LookupContextHost(ctx context.Context, host string) ([]string, error) {
+	return tnet.lookupContextHostServers(ctx, host, tnet.dnsServers, defaultDNSAttempts, defaultDNSTimeout)
+}
+
+// LookupContextHostServer resolves host against a single DNS server with a
+// bounded per-exchange timeout (one attempt). Callers use this to try
+// configured VPN DNS servers strictly sequentially so a working primary server
+// returns immediately without stalling on a blackholed backup server.
+func (tnet *Net) LookupContextHostServer(ctx context.Context, host string, server netip.Addr, timeout time.Duration) ([]string, error) {
+	return tnet.lookupContextHostServers(ctx, host, []netip.Addr{server}, 1, timeout)
+}
+
+func (tnet *Net) lookupContextHostServers(ctx context.Context, host string, servers []netip.Addr, attempts int, timeout time.Duration) ([]string, error) {
 	if host == "" || (!tnet.hasV6 && !tnet.hasV4) {
 		return nil, &net.DNSError{Err: errNoSuchHost.Error(), Name: host, IsNotFound: true}
 	}
@@ -898,13 +931,13 @@ func (tnet *Net) LookupContextHost(ctx context.Context, host string) ([]string, 
 	var lastErr error
 	if tnet.hasV4 {
 		go func() {
-			p, server, err := tnet.tryOneName(ctx, host+".", dnsmessage.TypeA)
+			p, server, err := tnet.tryOneNameWithServers(ctx, host+".", dnsmessage.TypeA, servers, attempts, timeout)
 			lane <- result{p, server, err}
 		}()
 	}
 	if tnet.hasV6 {
 		go func() {
-			p, server, err := tnet.tryOneName(ctx, host+".", dnsmessage.TypeAAAA)
+			p, server, err := tnet.tryOneNameWithServers(ctx, host+".", dnsmessage.TypeAAAA, servers, attempts, timeout)
 			lane <- result{p, server, err}
 		}()
 	}

@@ -20,12 +20,14 @@ import (
 // needs no elevated privileges. It exposes a Dialer/Resolver scoped to the
 // tunnel for the proxy to use, and tracks transferred byte counts.
 type NetstackDevice struct {
-	tun     *netstack.Net
-	dev     *device.Device
-	peerHex string
-	dns     []netip.Addr
-	has6    bool
-	closed  atomic.Bool
+	tun      *netstack.Net
+	dev      *device.Device
+	tcpBind  *conn.TcpBind
+	protocol int
+	peerHex  string
+	dns      []netip.Addr
+	has6     bool
+	closed   atomic.Bool
 
 	rxBytes atomic.Int64
 	txBytes atomic.Int64
@@ -41,8 +43,16 @@ type NetstackDevice struct {
 	// (e.g. a large asset download) is still in flight on it.
 	activeConns atomic.Int64
 
+	// test hook for sequential DNS lookup tests (nil in production).
+	lookupServerFn func(ctx context.Context, host string, server netip.Addr, timeout time.Duration) ([]string, error)
+
 	mu sync.Mutex
 }
+
+// dnsPerServerTimeout caps how long LookupHost waits on each individual VPN DNS
+// server before falling back to the next configured server. Package-level var
+// so unit tests can shrink it.
+var dnsPerServerTimeout = 1500 * time.Millisecond
 
 // trackConn registers one open proxied connection (paired with countingConn.Close).
 func (n *NetstackDevice) trackConn() { n.activeConns.Add(1) }
@@ -85,6 +95,7 @@ func StartNetstackWithProxy(conf *WgConf, proxy *UpstreamProxyConfig) (*Netstack
 		_ = tunDev.Close()
 		return nil, err
 	}
+	tcpBind, _ := bind.(*conn.TcpBind)
 	dev := device.NewDevice(tunDev, bind, device.NewLogger(device.LogLevelError, "wg-corplink "))
 	if err := dev.Up(); err != nil {
 		dev.Close()
@@ -101,7 +112,29 @@ func StartNetstackWithProxy(conf *WgConf, proxy *UpstreamProxyConfig) (*Netstack
 		return nil, fmt.Errorf("configure wireguard: %w", err)
 	}
 
-	return &NetstackDevice{tun: tnet, dev: dev, peerHex: peerHex, dns: dnsAddrs, has6: hasIPv6(localAddrs)}, nil
+	return &NetstackDevice{
+		tun:      tnet,
+		dev:      dev,
+		tcpBind:  tcpBind,
+		protocol: conf.Protocol,
+		peerHex:  peerHex,
+		dns:      dnsAddrs,
+		has6:     hasIPv6(localAddrs),
+	}, nil
+}
+
+// SetReconnectAllowed toggles whether a TCP WireGuard transport (protocol=1)
+// may auto-redial on peer EOF. Used during same-node make-before-break rotation
+// so a retiring tunnel never redials and kicks off its replacement session.
+func (n *NetstackDevice) SetReconnectAllowed(allowed bool) {
+	if n != nil && n.tcpBind != nil {
+		n.tcpBind.SetReconnectAllowed(allowed)
+	}
+}
+
+// Retire permanently disables TCP auto-redialing on a draining tunnel.
+func (n *NetstackDevice) Retire() {
+	n.SetReconnectAllowed(false)
 }
 
 // AddAllowedIPs appends additional CIDR routes onto the live peer's AllowedIPs
@@ -274,20 +307,73 @@ func (n *NetstackDevice) LastDialActivity() time.Time {
 	return time.Unix(0, ns)
 }
 
-// LookupHost resolves a hostname using the tunnel's DNS configuration.
+// LookupHost resolves a hostname using the tunnel's configured DNS servers
+// strictly sequentially (dns[0] first with ~2s timeout, falling back to dns[1]
+// only if dns[0] fails or yields no usable IP). This prevents a blackholed
+// backup DNS server (e.g. 8.8.8.8 behind GFW) from stalling lookups when
+// dns[0] (e.g. 223.5.5.5 or corporate VPNDNS) answers cleanly.
 func (n *NetstackDevice) LookupHost(ctx context.Context, host string) ([]string, error) {
-	addrs, err := n.tun.LookupContextHost(ctx, host)
-	if err != nil || n.has6 {
-		return addrs, err
+	if ip, err := netip.ParseAddr(strings.TrimSpace(host)); err == nil {
+		return []string{ip.String()}, nil
 	}
-	out := addrs[:0]
+	if len(n.dns) == 0 {
+		if n.tun == nil {
+			return nil, &net.DNSError{Err: "no dns servers configured", Name: host}
+		}
+		addrs, err := n.tun.LookupContextHost(ctx, host)
+		if err != nil {
+			return nil, err
+		}
+		return n.filterAddrs(addrs), nil
+	}
+
+	var lastErr error
+	for _, server := range n.dns {
+		if ctx.Err() != nil {
+			if lastErr != nil {
+				return nil, lastErr
+			}
+			return nil, ctx.Err()
+		}
+		sctx, cancel := context.WithTimeout(ctx, dnsPerServerTimeout)
+		var (
+			addrs []string
+			err   error
+		)
+		if n.lookupServerFn != nil {
+			addrs, err = n.lookupServerFn(sctx, host, server, dnsPerServerTimeout)
+		} else {
+			addrs, err = n.tun.LookupContextHostServer(sctx, host, server, dnsPerServerTimeout)
+		}
+		cancel()
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		filtered := n.filterAddrs(addrs)
+		if len(filtered) > 0 {
+			return filtered, nil
+		}
+		lastErr = &net.DNSError{Err: "no addresses found", Name: host, Server: server.String(), IsNotFound: true}
+	}
+	if lastErr != nil {
+		return nil, lastErr
+	}
+	return nil, &net.DNSError{Err: "no addresses found", Name: host}
+}
+
+func (n *NetstackDevice) filterAddrs(addrs []string) []string {
+	if n.has6 {
+		return addrs
+	}
+	out := make([]string, 0, len(addrs))
 	for _, addr := range addrs {
 		ip, err := netip.ParseAddr(addr)
 		if err != nil || !ip.Is6() {
 			out = append(out, addr)
 		}
 	}
-	return out, nil
+	return out
 }
 
 // Transfer returns the cumulative rx/tx byte counts observed on proxied conns.
@@ -317,6 +403,9 @@ func (n *NetstackDevice) Probe(ctx context.Context, probeAddr string) error {
 func (n *NetstackDevice) Close() {
 	if n.closed.Swap(true) {
 		return
+	}
+	if n.tcpBind != nil {
+		n.tcpBind.StopReconnect()
 	}
 	if n.dev != nil {
 		n.dev.Close()

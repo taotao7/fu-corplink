@@ -723,9 +723,16 @@ func (c *Client) prepareVPNEndpoint(host string, apiPort uint16) (*url.URL, erro
 }
 
 // FetchPeerInfo performs the signed WireGuard handshake exchange with the
-// active node, sending our public key, OTP, and jwt-token header.
+// active node, sending our configured public key, OTP, and jwt-token header.
 func (c *Client) FetchPeerInfo(ctx context.Context, otpOverride string) (*respWgInfo, error) {
-	return c.fetchPeerInfoWithBase(ctx, "", otpOverride)
+	return c.fetchPeerInfoWithBase(ctx, "", "", otpOverride)
+}
+
+// FetchPeerInfoWithKey is like FetchPeerInfo but uses an explicit WireGuard
+// public key (e.g. an ephemeral per-tunnel keypair for true make-before-break
+// rotation). When pubKey is empty it falls back to conf.PublicKey.
+func (c *Client) FetchPeerInfoWithKey(ctx context.Context, pubKey, otpOverride string) (*respWgInfo, error) {
+	return c.fetchPeerInfoWithBase(ctx, "", pubKey, otpOverride)
 }
 
 // FetchPeerInfoForNode probes node via /vpn/ping (capturing its node-issued
@@ -734,6 +741,12 @@ func (c *Client) FetchPeerInfo(ctx context.Context, otpOverride string) (*respWg
 // WITHOUT mutating c.vpnBase (so primary-tunnel ReportDevice calls are never
 // redirected onto a secondary node). Callers should serialize concurrent calls.
 func (c *Client) FetchPeerInfoForNode(ctx context.Context, node VPNInfo, otpOverride string) (*respWgInfo, error) {
+	return c.FetchPeerInfoForNodeWithKey(ctx, node, "", otpOverride)
+}
+
+// FetchPeerInfoForNodeWithKey is like FetchPeerInfoForNode with an explicit
+// per-tunnel WireGuard public key (falling back to conf.PublicKey if empty).
+func (c *Client) FetchPeerInfoForNodeWithKey(ctx context.Context, node VPNInfo, pubKey, otpOverride string) (*respWgInfo, error) {
 	serverRaw := c.conf.Snapshot().Server
 	endpointURL, err := vpnEndpointURL(serverRaw, node.IP, node.APIPort)
 	if err != nil {
@@ -751,14 +764,14 @@ func (c *Client) FetchPeerInfoForNode(ctx context.Context, node VPNInfo, otpOver
 	}
 
 	base := strings.TrimRight(endpointURL.String(), "/")
-	info, err := c.fetchPeerInfoWithBase(ctx, base, otpOverride)
+	info, err := c.fetchPeerInfoWithBase(ctx, base, pubKey, otpOverride)
 	if err != nil && pingErr != nil && strings.Contains(err.Error(), "vpn-token cookie missing") {
 		return nil, fmt.Errorf("%w (node ping failed: %v)", err, pingErr)
 	}
 	return info, err
 }
 
-func (c *Client) fetchPeerInfoWithBase(ctx context.Context, baseOverride, otpOverride string) (*respWgInfo, error) {
+func (c *Client) fetchPeerInfoWithBase(ctx context.Context, baseOverride, pubKeyOverride, otpOverride string) (*respWgInfo, error) {
 	otp := otpOverride
 	if otp == "" {
 		var err error
@@ -766,7 +779,10 @@ func (c *Client) fetchPeerInfoWithBase(ctx context.Context, baseOverride, otpOve
 			return nil, err
 		}
 	}
-	pubKey := c.conf.Snapshot().PublicKey
+	pubKey := pubKeyOverride
+	if pubKey == "" {
+		pubKey = c.conf.Snapshot().PublicKey
+	}
 	body := map[string]any{
 		"public_key": pubKey,
 		"otp":        otp,
@@ -802,29 +818,45 @@ func (c *Client) activateNode(v VPNInfo, probeCookies []*http.Cookie) error {
 // ReportDevice sends a connect (type 100) or disconnect (type 101) status
 // report to the active primary node for the given tunnel address / mode.
 func (c *Client) ReportDevice(ctx context.Context, address, mode string, disconnect bool) error {
-	return c.reportDeviceWithBase(ctx, "", address, mode, disconnect)
+	return c.reportDeviceWithBase(ctx, "", "", address, mode, disconnect)
+}
+
+// ReportDeviceWithKey is like ReportDevice using the session's WireGuard public
+// key (falling back to conf.PublicKey when pubKey is empty).
+func (c *Client) ReportDeviceWithKey(ctx context.Context, pubKey, address, mode string, disconnect bool) error {
+	return c.reportDeviceWithBase(ctx, "", pubKey, address, mode, disconnect)
 }
 
 // ReportDeviceForNode sends a connect or disconnect status report to a specific
 // VPN node endpoint without touching c.vpnBase.
 func (c *Client) ReportDeviceForNode(ctx context.Context, node VPNInfo, address, mode string, disconnect bool) error {
+	return c.ReportDeviceForNodeWithKey(ctx, node, "", address, mode, disconnect)
+}
+
+// ReportDeviceForNodeWithKey is like ReportDeviceForNode with an explicit
+// session WireGuard public key.
+func (c *Client) ReportDeviceForNodeWithKey(ctx context.Context, node VPNInfo, pubKey, address, mode string, disconnect bool) error {
 	endpointURL, err := vpnEndpointURL(c.conf.Snapshot().Server, node.IP, node.APIPort)
 	if err != nil {
 		return err
 	}
-	return c.reportDeviceWithBase(ctx, strings.TrimRight(endpointURL.String(), "/"), address, mode, disconnect)
+	return c.reportDeviceWithBase(ctx, strings.TrimRight(endpointURL.String(), "/"), pubKey, address, mode, disconnect)
 }
 
-func (c *Client) reportDeviceWithBase(ctx context.Context, baseOverride, address, mode string, disconnect bool) error {
+func (c *Client) reportDeviceWithBase(ctx context.Context, baseOverride, pubKeyOverride, address, mode string, disconnect bool) error {
 	reportType := "100"
 	api := apiKeepAliveVPN
 	if disconnect {
 		reportType = "101"
 		api = apiDisconnectVPN
 	}
+	pubKey := pubKeyOverride
+	if pubKey == "" {
+		pubKey = c.conf.Snapshot().PublicKey
+	}
 	body := map[string]any{
 		"ip":         address,
-		"public_key": c.conf.Snapshot().PublicKey,
+		"public_key": pubKey,
 		"mode":       mode,
 		"type":       reportType,
 	}

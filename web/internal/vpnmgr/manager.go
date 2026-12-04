@@ -100,10 +100,13 @@ type Manager struct {
 	proxy           *corplink.MixedProxy
 	proxyListenAddr string
 	connGen         uint64
+	connectDone     chan struct{}
 	since           time.Time
 	curID           int
 	curName         string
 	curAddress      string
+	curPubKey       string
+	curNode         corplink.VPNInfo
 
 	// traffic sampling
 	lastSampleTime time.Time
@@ -184,7 +187,7 @@ type Manager struct {
 	buildSecondaryFn  func(ctx context.Context, nodeID int) (nodeTunnelDev, corplink.VPNInfo, string, error)
 	reportSecondaryFn func(ctx context.Context, node corplink.VPNInfo, address, mode string, disconnect bool) error
 	primaryOverride   nodeTunnelDev
-	autoConnectFn     func(ctx context.Context) error
+	autoConnectFn     func(ctx context.Context, nodeID int) error
 }
 
 // New builds a Manager around a loaded config.
@@ -395,10 +398,27 @@ func sortKey(latency int64) int64 {
 	}
 }
 
+func (m *Manager) beginConnectingLocked() {
+	m.state = StateConnecting
+	if m.connectDone == nil {
+		m.connectDone = make(chan struct{})
+	}
+}
+
+func (m *Manager) finishConnectingLocked() {
+	if m.connectDone != nil {
+		close(m.connectDone)
+		m.connectDone = nil
+	}
+}
+
 func (m *Manager) setState(s ConnState, errMsg string) {
 	m.mu.Lock()
 	m.state = s
 	m.lastErr = errMsg
+	if s != StateConnecting {
+		m.finishConnectingLocked()
+	}
 	m.mu.Unlock()
 }
 

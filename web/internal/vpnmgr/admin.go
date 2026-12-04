@@ -156,9 +156,12 @@ func (m *Manager) Logout(ctx context.Context) error {
 	err := m.client.Logout(ctx)
 	m.mu.Lock()
 	m.state = StateLoggedOut
+	m.finishConnectingLocked()
 	m.curID = 0
 	m.curName = ""
 	m.curAddress = ""
+	m.curPubKey = ""
+	m.curNode = corplink.VPNInfo{}
 	m.lastErr = ""
 	m.mu.Unlock()
 	m.conf.Mutate(func(cfg *corplink.Config) {

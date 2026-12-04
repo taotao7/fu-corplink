@@ -8,6 +8,7 @@ import (
 	"net/netip"
 	"runtime"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -63,11 +64,13 @@ type TcpBind struct {
 	// When nil, connections are dialed directly via net.DialTCP.
 	dial tcpDialer
 
-	dataPool  sync.Pool
-	closeMu   sync.Mutex
-	recvChan  chan *recvData
-	closeChan chan struct{}
-	closed    bool
+	dataPool     sync.Pool
+	closeMu      sync.Mutex
+	recvChan     chan *recvData
+	closeChan    chan struct{}
+	closed       bool
+	closedAtomic atomic.Bool
+	noReconnect  atomic.Bool
 }
 
 type tcpConnState struct {
@@ -148,7 +151,11 @@ func (t *TcpBind) handleConn(state *tcpConnState, endpoint Endpoint) {
 			select {
 			case <-t.closeChan:
 			default:
-				log.Printf("tcp-bind: transport conn to %s closed: %v", endpoint.DstToString(), readErr)
+				if t.noReconnect.Load() {
+					log.Printf("tcp-bind: retired transport conn to %s closed: %v", endpoint.DstToString(), readErr)
+				} else {
+					log.Printf("tcp-bind: transport conn to %s closed: %v", endpoint.DstToString(), readErr)
+				}
 			}
 		}()
 		for {
@@ -251,13 +258,31 @@ func (t *TcpBind) Open(port uint16) (fns []ReceiveFunc, actualPort uint16, err e
 	t.recvChan = make(chan *recvData, tcpReceiveQueueSize)
 	t.closeChan = make(chan struct{})
 	t.closed = false
+	t.closedAtomic.Store(false)
 	t.closeMu.Unlock()
 
 	fn := t.makeReceive()
 	return []ReceiveFunc{fn}, port, nil
 }
 
+// SetReconnectAllowed controls whether getConn may dial a new TCP transport
+// connection when no live connection exists for an endpoint. Disabling
+// reconnect on a retiring tunnel prevents it from auto-redialing on peer EOF
+// and kicking off a replacement tunnel on the same WireGuard gateway during
+// make-before-break rotation. Existing open connections continue serving until
+// closed.
+func (t *TcpBind) SetReconnectAllowed(allowed bool) {
+	t.noReconnect.Store(!allowed)
+}
+
+// StopReconnect permanently disables TCP auto-redialing for this bind.
+func (t *TcpBind) StopReconnect() {
+	t.noReconnect.Store(true)
+}
+
 func (t *TcpBind) Close() error {
+	t.closedAtomic.Store(true)
+	t.noReconnect.Store(true)
 	var err error
 	t.tcpConnMap.Range(func(endpoint string, v *tcpConnState) bool {
 		if e := v.conn.Close(); e != nil {
@@ -281,12 +306,18 @@ func (t *TcpBind) getConn(endpoint Endpoint) (*tcpConnState, error) {
 	if ok {
 		return state, nil
 	}
+	if t.closedAtomic.Load() || t.noReconnect.Load() {
+		return nil, net.ErrClosed
+	}
 
 	t.connMu.Lock()
 	defer t.connMu.Unlock()
 	state, ok = t.tcpConnMap.Load(key)
 	if ok {
 		return state, nil
+	}
+	if t.closedAtomic.Load() || t.noReconnect.Load() {
+		return nil, net.ErrClosed
 	}
 
 	ip := make(net.IP, net.IPv6len)

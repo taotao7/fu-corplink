@@ -22,13 +22,13 @@ var (
 	// warm in cache before the janitor closes it and frees the gateway session.
 	nodeTunnelIdleTTL = 90 * time.Second
 
-	// nodeTunnelRefreshAfter rotates an actively-used secondary tunnel well
-	// before Feilian's ~60s gateway data-plane cutoff.
-	nodeTunnelRefreshAfter = 25 * time.Second
+	// nodeTunnelRefreshAfter rotates an actively-used secondary tunnel safely
+	// before Feilian's ~60s gateway data-plane cutoff without excessive churn.
+	nodeTunnelRefreshAfter = 38 * time.Second
 
 	// nodeTunnelActiveWindow marks a secondary tunnel as "actively used" if it
 	// served a dial/lookup within this window (eligible for proactive refresh).
-	nodeTunnelActiveWindow = 45 * time.Second
+	nodeTunnelActiveWindow = 55 * time.Second
 
 	// nodePoolSweepInterval is how often the secondary pool janitor checks for
 	// idle expirations and active refreshes.
@@ -65,11 +65,22 @@ type nodeTunnelDev interface {
 	Close()
 }
 
+type reconnectController interface {
+	SetReconnectAllowed(allowed bool)
+}
+
+func setDevReconnectAllowed(dev nodeTunnelDev, allowed bool) {
+	if rc, ok := dev.(reconnectController); ok {
+		rc.SetReconnectAllowed(allowed)
+	}
+}
+
 type nodeTunnelEntry struct {
 	nodeID     int
 	node       corplink.VPNInfo
 	dev        nodeTunnelDev
 	address    string
+	pubKey     string
 	createdAt  time.Time
 	lastUsed   time.Time
 	refreshing bool
@@ -84,6 +95,20 @@ type nodeTunnelFlight struct {
 type autoConnectFlight struct {
 	done chan struct{}
 	err  error
+}
+
+// IsPrimaryNode reports whether nodeID is currently served by the primary hot
+// tunnel (nodeID == 0, or nodeID matching the connected primary node). Used by
+// MixedProxy so named primary nodes (e.g. "corplink-node-2840") share the 8s
+// primary hot path, RefreshKick, recentDial tracking, and primary DNS cache.
+func (m *Manager) IsPrimaryNode(nodeID int) bool {
+	if nodeID == 0 {
+		return true
+	}
+	m.mu.Lock()
+	isPrimary := m.state == StateConnected && m.curID != 0 && nodeID == m.curID
+	m.mu.Unlock()
+	return isPrimary
 }
 
 // DialForNode dials network/addr through the primary hot tunnel (when nodeID is
@@ -147,119 +172,201 @@ func (m *Manager) primaryDeviceLocked() nodeTunnelDev {
 	return nil
 }
 
-func (m *Manager) resolveTunnelForNode(ctx context.Context, nodeID int) (nodeTunnelDev, bool, error) {
-	m.mu.Lock()
-	st := m.state
-	curID := m.curID
-	primary := m.primaryDeviceLocked()
-	m.mu.Unlock()
-
-	if st == StateLoggedOut {
-		return nil, false, errors.New("corplink not logged in")
-	}
-	if st == StateDisconnecting {
-		return nil, false, errors.New("corplink disconnecting")
-	}
-
+func (m *Manager) primaryOwnerForNode(nodeID int) (nodeTunnelDev, bool) {
 	if nodeID == 0 {
-		if st == StateConnected && primary != nil {
+		return nil, false
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.state == StateConnected && m.curID == nodeID {
+		if dev := m.primaryDeviceLocked(); dev != nil {
+			return dev, true
+		}
+	}
+	return nil, false
+}
+
+func (m *Manager) resolveTunnelForNode(ctx context.Context, nodeID int) (nodeTunnelDev, bool, error) {
+	for {
+		m.mu.Lock()
+		st := m.state
+		curID := m.curID
+		primary := m.primaryDeviceLocked()
+		connDone := m.connectDone
+		m.mu.Unlock()
+
+		if st == StateLoggedOut {
+			return nil, false, errors.New("corplink not logged in")
+		}
+		if st == StateDisconnecting {
+			return nil, false, errors.New("corplink disconnecting")
+		}
+
+		// Connected primary always owns nodeID == 0 and nodeID == curID.
+		if st == StateConnected && primary != nil && (nodeID == 0 || nodeID == curID) {
 			return primary, false, nil
 		}
-		dev, err := m.ensurePrimaryTunnel(ctx)
-		return dev, false, err
-	}
 
-	if st == StateConnected && primary != nil && nodeID == curID {
-		return primary, false, nil
-	}
+		// If a primary Connect/reconnect is already in flight, wait for it to
+		// settle before starting any secondary build — it may be connecting to
+		// this exact nodeID, and a parallel session would collide on the gateway.
+		if st == StateConnecting && connDone != nil {
+			select {
+			case <-connDone:
+				continue
+			case <-ctx.Done():
+				return nil, false, ctx.Err()
+			}
+		}
 
-	dev, err := m.getOrBuildNodeTunnel(ctx, nodeID)
-	return dev, true, err
+		// When not yet connected (StateLoggedIn), bring up primary on-demand
+		// (using nodeID when specified) instead of creating an orphan secondary
+		// tunnel while primary is disconnected.
+		if st != StateConnected || primary == nil {
+			dev, err := m.ensurePrimaryTunnel(ctx, nodeID)
+			if err != nil {
+				return nil, false, err
+			}
+			m.mu.Lock()
+			connectedID := m.curID
+			curPrimary := m.primaryDeviceLocked()
+			connected := m.state == StateConnected && curPrimary != nil
+			m.mu.Unlock()
+			if connected && (nodeID == 0 || nodeID == connectedID) {
+				return curPrimary, false, nil
+			}
+			if nodeID == 0 {
+				return dev, false, nil
+			}
+			// Primary connected onto a different node while we waited; loop to
+			// acquire a secondary tunnel for nodeID cleanly.
+			continue
+		}
+
+		// Connected primary owns curID != nodeID: serve via per-node secondary pool.
+		dev, err := m.getOrBuildNodeTunnel(ctx, nodeID)
+		if err != nil {
+			return nil, false, err
+		}
+		if primaryDev, ok := m.primaryOwnerForNode(nodeID); ok && primaryDev == dev {
+			return dev, false, nil
+		}
+		return dev, true, nil
+	}
 }
 
 // ensurePrimaryTunnel triggers a serialized on-demand primary Connect when a
 // proxied request arrives while StateLoggedIn (and no interactive OTP is
 // required). Concurrent callers share the same in-flight Connect attempt.
-func (m *Manager) ensurePrimaryTunnel(ctx context.Context) (nodeTunnelDev, error) {
-	m.mu.Lock()
-	if m.state == StateConnected {
-		if dev := m.primaryDeviceLocked(); dev != nil {
-			m.mu.Unlock()
-			return dev, nil
+func (m *Manager) ensurePrimaryTunnel(ctx context.Context, preferredNodeID int) (nodeTunnelDev, error) {
+	for {
+		m.mu.Lock()
+		if m.state == StateConnected {
+			if dev := m.primaryDeviceLocked(); dev != nil {
+				m.mu.Unlock()
+				return dev, nil
+			}
 		}
-	}
-	if m.state == StateLoggedOut {
+		if m.state == StateLoggedOut {
+			m.mu.Unlock()
+			return nil, errors.New("corplink not logged in")
+		}
+		if m.state == StateDisconnecting {
+			m.mu.Unlock()
+			return nil, errors.New("corplink disconnecting")
+		}
+		connDone := m.connectDone
+		connecting := m.state == StateConnecting && connDone != nil
 		m.mu.Unlock()
-		return nil, errors.New("corplink not logged in")
-	}
-	if m.state == StateDisconnecting {
-		m.mu.Unlock()
-		return nil, errors.New("corplink disconnecting")
-	}
-	m.mu.Unlock()
 
-	m.autoConnMu.Lock()
-	// Re-check after acquiring autoConnMu in case a previous auto-connect just finished.
-	m.mu.Lock()
-	if m.state == StateConnected {
-		if dev := m.primaryDeviceLocked(); dev != nil {
+		if connecting {
+			select {
+			case <-connDone:
+				continue
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
+
+		m.autoConnMu.Lock()
+		// Re-check after acquiring autoConnMu in case a previous connect just settled.
+		m.mu.Lock()
+		if m.state == StateConnected {
+			if dev := m.primaryDeviceLocked(); dev != nil {
+				m.mu.Unlock()
+				m.autoConnMu.Unlock()
+				return dev, nil
+			}
+		}
+		if m.state == StateConnecting && m.connectDone != nil && m.autoConnFlight == nil {
+			cd := m.connectDone
 			m.mu.Unlock()
 			m.autoConnMu.Unlock()
-			return dev, nil
-		}
-	}
-	m.mu.Unlock()
-
-	flight := m.autoConnFlight
-	if flight == nil {
-		flight = &autoConnectFlight{done: make(chan struct{})}
-		m.autoConnFlight = flight
-		if !m.spawnBG(func() {
-			bctx, cancel := context.WithTimeout(m.bgCtx, secondaryBuildTimeout)
-			defer cancel()
-			var err error
-			if m.autoConnectFn != nil {
-				err = m.autoConnectFn(bctx)
-			} else {
-				err = m.Connect(bctx, 0, "")
+			select {
+			case <-cd:
+				continue
+			case <-ctx.Done():
+				return nil, ctx.Err()
 			}
-			flight.err = err
-			m.autoConnMu.Lock()
-			if m.autoConnFlight == flight {
+		}
+		m.mu.Unlock()
+
+		flight := m.autoConnFlight
+		if flight == nil {
+			flight = &autoConnectFlight{done: make(chan struct{})}
+			m.autoConnFlight = flight
+			reqNodeID := preferredNodeID
+			if !m.spawnBG(func() {
+				bctx, cancel := context.WithTimeout(m.bgCtx, secondaryBuildTimeout)
+				defer cancel()
+				var err error
+				if m.autoConnectFn != nil {
+					err = m.autoConnectFn(bctx, reqNodeID)
+				} else {
+					err = m.Connect(bctx, reqNodeID, "")
+				}
+				flight.err = err
+				m.autoConnMu.Lock()
+				if m.autoConnFlight == flight {
+					m.autoConnFlight = nil
+				}
+				close(flight.done)
+				m.autoConnMu.Unlock()
+			}) {
 				m.autoConnFlight = nil
+				flight.err = errors.New("corplink shutting down")
+				close(flight.done)
 			}
-			close(flight.done)
-			m.autoConnMu.Unlock()
-		}) {
-			m.autoConnFlight = nil
-			flight.err = errors.New("corplink shutting down")
-			close(flight.done)
 		}
-	}
-	m.autoConnMu.Unlock()
+		m.autoConnMu.Unlock()
 
-	select {
-	case <-flight.done:
-		if flight.err != nil {
-			return nil, flight.err
+		select {
+		case <-flight.done:
+			if flight.err != nil {
+				return nil, flight.err
+			}
+		case <-ctx.Done():
+			return nil, ctx.Err()
 		}
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	}
 
-	m.mu.Lock()
-	dev := m.primaryDeviceLocked()
-	st := m.state
-	m.mu.Unlock()
-	if st != StateConnected || dev == nil {
-		return nil, errors.New("primary tunnel unavailable after auto-connect")
+		m.mu.Lock()
+		dev := m.primaryDeviceLocked()
+		st := m.state
+		m.mu.Unlock()
+		if st != StateConnected || dev == nil {
+			return nil, errors.New("primary tunnel unavailable after auto-connect")
+		}
+		return dev, nil
 	}
-	return dev, nil
 }
 
 // getOrBuildNodeTunnel returns a warm cached tunnel for nodeID or performs a
 // deduplicated singleflight build.
 func (m *Manager) getOrBuildNodeTunnel(ctx context.Context, nodeID int) (nodeTunnelDev, error) {
+	if primary, ok := m.primaryOwnerForNode(nodeID); ok {
+		return primary, nil
+	}
+
 	now := time.Now()
 	m.nodePoolMu.Lock()
 	if entry, ok := m.nodeTunnels[nodeID]; ok {
@@ -293,13 +400,26 @@ func (m *Manager) getOrBuildNodeTunnel(ctx context.Context, nodeID int) (nodeTun
 }
 
 func (m *Manager) runSecondaryBuild(nodeID int, flight *nodeTunnelFlight) {
+	// Check primary ownership before dialing so a racing primary Connect never
+	// spawns a duplicate session on the same nodeID.
+	if primary, ok := m.primaryOwnerForNode(nodeID); ok {
+		m.nodePoolMu.Lock()
+		delete(m.nodeFlights, nodeID)
+		flight.dev = primary
+		close(flight.done)
+		m.nodePoolMu.Unlock()
+		return
+	}
+
 	bctx, cancel := context.WithTimeout(m.bgCtx, secondaryBuildTimeout)
 	defer cancel()
 
-	dev, node, addr, err := m.buildSecondary(bctx, nodeID)
+	dev, node, addr, pubKey, err := m.buildSecondary(bctx, nodeID)
 
 	m.mu.Lock()
 	st := m.state
+	curID := m.curID
+	primary := m.primaryDeviceLocked()
 	m.mu.Unlock()
 
 	m.nodePoolMu.Lock()
@@ -310,10 +430,22 @@ func (m *Manager) runSecondaryBuild(nodeID int, flight *nodeTunnelFlight) {
 		m.nodePoolMu.Unlock()
 		return
 	}
+	// Re-check primary ownership before caching: if primary connected to nodeID
+	// while we were building, reuse primary and close dev WITHOUT sending
+	// disconnect=true.
+	if st == StateConnected && curID == nodeID && primary != nil {
+		flight.dev = primary
+		close(flight.done)
+		m.nodePoolMu.Unlock()
+		setDevReconnectAllowed(dev, false)
+		dev.Close()
+		return
+	}
 	if m.bgCtx.Err() != nil || st == StateLoggedOut || st == StateDisconnecting {
 		flight.err = errors.New("corplink disconnected")
 		close(flight.done)
 		m.nodePoolMu.Unlock()
+		setDevReconnectAllowed(dev, false)
 		dev.Close()
 		return
 	}
@@ -328,6 +460,7 @@ func (m *Manager) runSecondaryBuild(nodeID int, flight *nodeTunnelFlight) {
 		node:      node,
 		dev:       dev,
 		address:   addr,
+		pubKey:    pubKey,
 		createdAt: now,
 		lastUsed:  now,
 	}
@@ -336,23 +469,25 @@ func (m *Manager) runSecondaryBuild(nodeID int, flight *nodeTunnelFlight) {
 	m.nodePoolMu.Unlock()
 
 	if old != nil {
+		setDevReconnectAllowed(old.dev, false)
 		old.dev.Close()
 	}
 }
 
-func (m *Manager) buildSecondary(ctx context.Context, nodeID int) (nodeTunnelDev, corplink.VPNInfo, string, error) {
+func (m *Manager) buildSecondary(ctx context.Context, nodeID int) (nodeTunnelDev, corplink.VPNInfo, string, string, error) {
 	if m.buildSecondaryFn != nil {
-		return m.buildSecondaryFn(ctx, nodeID)
+		dev, node, addr, err := m.buildSecondaryFn(ctx, nodeID)
+		return dev, node, addr, "", err
 	}
 	return m.buildLiveSecondaryTunnel(ctx, nodeID)
 }
 
-func (m *Manager) buildLiveSecondaryTunnel(ctx context.Context, nodeID int) (nodeTunnelDev, corplink.VPNInfo, string, error) {
+func (m *Manager) buildLiveSecondaryTunnel(ctx context.Context, nodeID int) (nodeTunnelDev, corplink.VPNInfo, string, string, error) {
 	var lastErr error
 	for attempt := 0; attempt < secondaryProbeAttempts; attempt++ {
 		device, wgConf, node, err := m.buildTunnelForNode(ctx, nodeID, "")
 		if err != nil {
-			return nil, corplink.VPNInfo{}, "", err
+			return nil, corplink.VPNInfo{}, "", "", err
 		}
 		probeAddr := tunnelProbeAddr(wgConf)
 		pctx, cancel := context.WithTimeout(ctx, secondaryProbeTimeout)
@@ -363,24 +498,25 @@ func (m *Manager) buildLiveSecondaryTunnel(ctx context.Context, nodeID int) (nod
 				log.Printf("secondary node %d data-path probe warning: %v (continuing)", nodeID, perr)
 			}
 			mode := routeModeReport(m.conf.RouteModeOrDefault())
-			_ = m.reportSecondary(ctx, *node, wgConf.Address, mode, false)
-			return device, *node, wgConf.Address, nil
+			_ = m.reportSecondary(ctx, *node, wgConf.PublicKey, wgConf.Address, mode, false)
+			return device, *node, wgConf.Address, wgConf.PublicKey, nil
 		}
 		lastErr = perr
 		log.Printf("secondary node %d failed data-path probe (attempt %d/%d): %v", nodeID, attempt+1, secondaryProbeAttempts, perr)
+		device.Retire()
 		device.Close()
 	}
 	if lastErr == nil {
 		lastErr = fmt.Errorf("secondary node %d probe failed", nodeID)
 	}
-	return nil, corplink.VPNInfo{}, "", lastErr
+	return nil, corplink.VPNInfo{}, "", "", lastErr
 }
 
-func (m *Manager) reportSecondary(ctx context.Context, node corplink.VPNInfo, address, mode string, disconnect bool) error {
+func (m *Manager) reportSecondary(ctx context.Context, node corplink.VPNInfo, pubKey, address, mode string, disconnect bool) error {
 	if m.reportSecondaryFn != nil {
 		return m.reportSecondaryFn(ctx, node, address, mode, disconnect)
 	}
-	return m.client.ReportDeviceForNode(ctx, node, address, mode, disconnect)
+	return m.client.ReportDeviceForNodeWithKey(ctx, node, pubKey, address, mode, disconnect)
 }
 
 func (m *Manager) touchSecondary(nodeID int, dev nodeTunnelDev) {
@@ -393,7 +529,9 @@ func (m *Manager) touchSecondary(nodeID int, dev nodeTunnelDev) {
 
 // maybeEvictStaleSecondary removes a cached secondary tunnel when it suffers a
 // retryable timeout/abort after minSecondaryEvictAge (the signature of a
-// gateway data-plane cutoff), so the next retry builds a fresh session.
+// gateway data-plane cutoff), so the next retry builds a fresh session. Does
+// NOT send disconnect=true because the caller's retry immediately creates a
+// replacement session on the same node.
 func (m *Manager) maybeEvictStaleSecondary(nodeID int, dev nodeTunnelDev, err error) {
 	if !isSecondaryRetryableErr(err) {
 		return
@@ -408,15 +546,10 @@ func (m *Manager) maybeEvictStaleSecondary(nodeID int, dev nodeTunnelDev, err er
 
 	if evicted != nil {
 		log.Printf("evicting stale secondary tunnel for node %d after dial error: %v", nodeID, err)
-		mode := routeModeReport(m.conf.RouteModeOrDefault())
+		setDevReconnectAllowed(evicted.dev, false)
 		drainAfter, drainMax := secondaryDrainAfter, secondaryDrainMax
 		if !m.spawnBG(func() {
 			waitDrainedCtx(m.bgCtx, evicted.dev, drainAfter, drainMax, time.Second)
-			if evicted.address != "" && m.bgCtx.Err() == nil {
-				rctx, cancel := context.WithTimeout(m.bgCtx, 2*time.Second)
-				_ = m.reportSecondary(rctx, evicted.node, evicted.address, mode, true)
-				cancel()
-			}
 			evicted.dev.Close()
 		}) {
 			evicted.dev.Close()
@@ -438,27 +571,36 @@ func isSecondaryRetryableErr(err error) bool {
 	return strings.Contains(err.Error(), "operation aborted")
 }
 
-// evictIdleSecondary closes a cached secondary tunnel for nodeID if it has no
-// active connections (called when primary connects to the same nodeID).
-func (m *Manager) evictIdleSecondary(nodeID int) {
+// retireSecondaryForPrimary unconditionally removes any cached secondary tunnel
+// for nodeID (even if ActiveConns() > 0), stops TCP auto-redial immediately,
+// and drains/closes it WITHOUT sending disconnect=true (since primary owns
+// nodeID and must not be kicked off the gateway).
+func (m *Manager) retireSecondaryForPrimary(nodeID int) {
 	if nodeID == 0 {
 		return
 	}
-	var evicted *nodeTunnelEntry
+	var retired *nodeTunnelEntry
 	m.nodePoolMu.Lock()
-	if entry, ok := m.nodeTunnels[nodeID]; ok && entry.dev.ActiveConns() == 0 {
-		evicted = entry
+	if entry, ok := m.nodeTunnels[nodeID]; ok {
+		retired = entry
 		delete(m.nodeTunnels, nodeID)
 	}
 	m.nodePoolMu.Unlock()
-	if evicted != nil {
-		mode := routeModeReport(m.conf.RouteModeOrDefault())
-		if evicted.address != "" && m.bgCtx.Err() == nil {
-			rctx, cancel := context.WithTimeout(m.bgCtx, 2*time.Second)
-			_ = m.reportSecondary(rctx, evicted.node, evicted.address, mode, true)
-			cancel()
-		}
-		evicted.dev.Close()
+
+	if retired == nil {
+		return
+	}
+	setDevReconnectAllowed(retired.dev, false)
+	if retired.dev.ActiveConns() == 0 {
+		retired.dev.Close()
+		return
+	}
+	drainAfter, drainMax := secondaryDrainAfter, secondaryDrainMax
+	if !m.spawnBG(func() {
+		waitDrainedCtx(m.bgCtx, retired.dev, drainAfter, drainMax, time.Second)
+		retired.dev.Close()
+	}) {
+		retired.dev.Close()
 	}
 }
 
@@ -488,12 +630,27 @@ func (m *Manager) runNodePoolJanitor(ctx context.Context, sweepInterval time.Dur
 }
 
 func (m *Manager) sweepNodePool(ctx context.Context) {
+	m.mu.Lock()
+	primaryID := 0
+	if m.state == StateConnected {
+		primaryID = m.curID
+	}
+	m.mu.Unlock()
+
 	now := time.Now()
 	var toEvict []*nodeTunnelEntry
+	var toRetirePrimary []*nodeTunnelEntry
 	var toRefresh []int
 
 	m.nodePoolMu.Lock()
 	for id, entry := range m.nodeTunnels {
+		// Unconditionally remove any secondary entry matching the active
+		// primary node — never refresh it, and close without disconnect=true.
+		if primaryID != 0 && id == primaryID {
+			toRetirePrimary = append(toRetirePrimary, entry)
+			delete(m.nodeTunnels, id)
+			continue
+		}
 		if now.Sub(entry.lastUsed) > nodeTunnelIdleTTL && entry.dev.ActiveConns() == 0 {
 			toEvict = append(toEvict, entry)
 			delete(m.nodeTunnels, id)
@@ -508,12 +665,29 @@ func (m *Manager) sweepNodePool(ctx context.Context) {
 	}
 	m.nodePoolMu.Unlock()
 
+	for _, e := range toRetirePrimary {
+		setDevReconnectAllowed(e.dev, false)
+		if e.dev.ActiveConns() == 0 {
+			e.dev.Close()
+			continue
+		}
+		ent := e
+		drainAfter, drainMax := secondaryDrainAfter, secondaryDrainMax
+		if !m.spawnBG(func() {
+			waitDrainedCtx(m.bgCtx, ent.dev, drainAfter, drainMax, time.Second)
+			ent.dev.Close()
+		}) {
+			ent.dev.Close()
+		}
+	}
+
 	mode := routeModeReport(m.conf.RouteModeOrDefault())
 	for _, e := range toEvict {
 		log.Printf("expiring idle secondary tunnel for node %d", e.nodeID)
+		setDevReconnectAllowed(e.dev, false)
 		if e.address != "" && ctx.Err() == nil {
 			rctx, cancel := context.WithTimeout(ctx, 2*time.Second)
-			_ = m.reportSecondary(rctx, e.node, e.address, mode, true)
+			_ = m.reportSecondary(rctx, e.node, e.pubKey, e.address, mode, true)
 			cancel()
 		}
 		e.dev.Close()
@@ -532,50 +706,74 @@ func (m *Manager) sweepNodePool(ctx context.Context) {
 }
 
 func (m *Manager) refreshSecondaryNode(ctx context.Context, nodeID int) {
+	// If primary now owns nodeID, retire without refreshing or disconnect=true.
+	if _, ownedByPrimary := m.primaryOwnerForNode(nodeID); ownedByPrimary {
+		m.retireSecondaryForPrimary(nodeID)
+		return
+	}
+
+	// Defense-in-depth for protocol=1: disable TCP auto-redial on the current
+	// secondary device while building its replacement (re-enabled if build fails).
+	var curDev nodeTunnelDev
+	m.nodePoolMu.Lock()
+	if entry, ok := m.nodeTunnels[nodeID]; ok {
+		curDev = entry.dev
+	}
+	m.nodePoolMu.Unlock()
+	if curDev != nil {
+		setDevReconnectAllowed(curDev, false)
+	}
+
 	bctx, cancel := context.WithTimeout(ctx, secondaryBuildTimeout)
 	defer cancel()
 
-	newDev, newNode, newAddr, err := m.buildSecondary(bctx, nodeID)
+	newDev, newNode, newAddr, newPubKey, err := m.buildSecondary(bctx, nodeID)
+
+	if _, ownedByPrimary := m.primaryOwnerForNode(nodeID); ownedByPrimary {
+		if newDev != nil {
+			setDevReconnectAllowed(newDev, false)
+			newDev.Close()
+		}
+		m.retireSecondaryForPrimary(nodeID)
+		return
+	}
 
 	var oldDev nodeTunnelDev
-	var oldNode corplink.VPNInfo
-	var oldAddr string
-
 	m.nodePoolMu.Lock()
 	entry, ok := m.nodeTunnels[nodeID]
 	if !ok || ctx.Err() != nil {
 		m.nodePoolMu.Unlock()
 		if newDev != nil {
+			setDevReconnectAllowed(newDev, false)
 			newDev.Close()
 		}
 		return
 	}
 	entry.refreshing = false
 	if err != nil {
+		sameDev := entry.dev == curDev
 		m.nodePoolMu.Unlock()
+		if sameDev && curDev != nil {
+			setDevReconnectAllowed(curDev, true)
+		}
 		log.Printf("secondary tunnel refresh for node %d failed: %v", nodeID, err)
 		return
 	}
 	oldDev = entry.dev
-	oldNode = entry.node
-	oldAddr = entry.address
 	entry.dev = newDev
 	entry.node = newNode
 	entry.address = newAddr
+	entry.pubKey = newPubKey
 	entry.createdAt = time.Now()
 	m.nodePoolMu.Unlock()
 
 	log.Printf("secondary tunnel refreshed for node %d (%s)", nodeID, newAddr)
 	if oldDev != nil {
-		mode := routeModeReport(m.conf.RouteModeOrDefault())
+		// Same-node rotation: drain and close WITHOUT sending disconnect=true.
+		setDevReconnectAllowed(oldDev, false)
 		drainAfter, drainMax := secondaryDrainAfter, secondaryDrainMax
 		if !m.spawnBG(func() {
 			waitDrainedCtx(m.bgCtx, oldDev, drainAfter, drainMax, time.Second)
-			if oldAddr != "" && m.bgCtx.Err() == nil {
-				rctx, rcancel := context.WithTimeout(m.bgCtx, 2*time.Second)
-				_ = m.reportSecondary(rctx, oldNode, oldAddr, mode, true)
-				rcancel()
-			}
 			oldDev.Close()
 		}) {
 			oldDev.Close()
@@ -598,9 +796,10 @@ func (m *Manager) closeSecondaryTunnels(ctx context.Context, reportDisconnect bo
 	}
 	mode := routeModeReport(m.conf.RouteModeOrDefault())
 	for _, e := range entries {
+		setDevReconnectAllowed(e.dev, false)
 		if reportDisconnect && e.address != "" {
 			rctx, cancel := context.WithTimeout(ctx, 2*time.Second)
-			_ = m.reportSecondary(rctx, e.node, e.address, mode, true)
+			_ = m.reportSecondary(rctx, e.node, e.pubKey, e.address, mode, true)
 			cancel()
 		}
 		e.dev.Close()
