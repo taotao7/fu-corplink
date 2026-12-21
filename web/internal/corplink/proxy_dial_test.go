@@ -236,3 +236,48 @@ func TestDialKicksRefreshOnlyForLiveHosts(t *testing.T) {
 		t.Fatalf("warm live host timeout must fire RefreshKick")
 	}
 }
+
+// While BeginRefresh is active, new primary dials pause until SetTunnel swaps
+// in the replacement tunnel (avoiding dialing onto a retiring TCP transport
+// about to receive EOF) and fall back cleanly if endRefresh cancels on error.
+func TestDialWaitsForBeginRefreshSwapAndFallback(t *testing.T) {
+	setDialTimeouts(t, 5*time.Second, 2*time.Second)
+
+	var oldCalls, newCalls atomic.Int32
+	p := NewMixedProxy(pipeDialer(&oldCalls), nil)
+
+	endRefresh := p.BeginRefresh()
+	go func() {
+		time.Sleep(40 * time.Millisecond)
+		p.SetTunnel(pipeDialer(&newCalls), nil)
+		endRefresh()
+	}()
+
+	conn, err := p.dialContext(context.Background(), "tcp", "10.0.0.1", "80")
+	if err != nil {
+		t.Fatalf("dial during refresh failed: %v", err)
+	}
+	conn.Close()
+	if oldCalls.Load() != 0 {
+		t.Fatalf("oldCalls = %d, want 0 (dial must wait for replacement tunnel)", oldCalls.Load())
+	}
+	if newCalls.Load() != 1 {
+		t.Fatalf("newCalls = %d, want 1", newCalls.Load())
+	}
+
+	// If refresh aborts without calling SetTunnel, endRefresh releases waiters
+	// to dial the existing tunnel.
+	endFail := p.BeginRefresh()
+	go func() {
+		time.Sleep(30 * time.Millisecond)
+		endFail()
+	}()
+	conn2, err := p.dialContext(context.Background(), "tcp", "10.0.0.1", "80")
+	if err != nil {
+		t.Fatalf("dial after aborted refresh failed: %v", err)
+	}
+	conn2.Close()
+	if newCalls.Load() != 2 {
+		t.Fatalf("newCalls = %d, want 2 after aborted refresh fallback", newCalls.Load())
+	}
+}

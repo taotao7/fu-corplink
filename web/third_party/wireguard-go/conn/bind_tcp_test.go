@@ -354,6 +354,9 @@ func TestTcpBindOnActiveDropFiresOnActiveEOFAndNotOnRetiredOrClose(t *testing.T)
 	}
 
 	// 1. Active socket EOF fires onActiveDrop with endpoint and io.EOF.
+	if bind.HasActiveDrop() {
+		t.Fatalf("fresh bind must not report HasActiveDrop")
+	}
 	if err := bind.Send([][]byte{[]byte("pkt-1")}, ep); err != nil {
 		t.Fatalf("Send #1: %v", err)
 	}
@@ -380,6 +383,9 @@ func TestTcpBindOnActiveDropFiresOnActiveEOFAndNotOnRetiredOrClose(t *testing.T)
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatalf("onActiveDrop did not fire after active peer EOF")
+	}
+	if !bind.HasActiveDrop() {
+		t.Fatalf("HasActiveDrop must be true after active peer EOF")
 	}
 
 	// 2. Late registration after an active drop still surfaces the drop once.
@@ -435,5 +441,8 @@ func TestTcpBindOnActiveDropFiresOnActiveEOFAndNotOnRetiredOrClose(t *testing.T)
 	case ev := <-closeDrops:
 		t.Fatalf("Close() must not fire onActiveDrop, got %+v", ev)
 	case <-time.After(80 * time.Millisecond):
+	}
+	if bind2.HasActiveDrop() {
+		t.Fatalf("orderly Close() must not set HasActiveDrop")
 	}
 }

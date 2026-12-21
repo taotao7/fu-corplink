@@ -1,7 +1,8 @@
 package corplink
 
 import (
-	"crypto/md5"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -35,10 +36,15 @@ const (
 )
 
 const (
-	defaultDeviceName  = "DollarOS"
-	defaultSocksListen = "0.0.0.0:8989"
-	defaultAccountType = "userid"
-	cookieFileSuffix   = "cookies.json"
+	defaultDeviceNamePrefix = "DollarOS"
+	// LegacyDefaultDeviceID is md5("DollarOS"), produced by earlier builds that
+	// derived device_id deterministically from the fixed default device name.
+	// Every default deployment shared this ID and kicked each other on the
+	// CorpLink gateway even across different user accounts.
+	LegacyDefaultDeviceID = "689d0ce0db60b6900c45cfd93f74f2c8"
+	defaultSocksListen    = "0.0.0.0:8989"
+	defaultAccountType    = "userid"
+	cookieFileSuffix      = "cookies.json"
 )
 
 // Config is the on-disk configuration. It is shared between the corplink client
@@ -264,16 +270,66 @@ func LoadConfig(path string) (*Config, error) {
 	return c, nil
 }
 
+func generateDeviceID() (string, error) {
+	var raw [16]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		return "", fmt.Errorf("generate device_id: %w", err)
+	}
+	return hex.EncodeToString(raw[:]), nil
+}
+
+func defaultDeviceNameForID(deviceID string) string {
+	if len(deviceID) >= 8 {
+		return defaultDeviceNamePrefix + "-" + deviceID[:8]
+	}
+	return defaultDeviceNamePrefix
+}
+
+// HasLegacyDefaultDeviceID reports whether the config still uses the shared
+// deterministic device_id md5("DollarOS") from earlier builds.
+func (c *Config) HasLegacyDefaultDeviceID() bool {
+	return c.Snapshot().DeviceID == LegacyDefaultDeviceID
+}
+
+// ResetDeviceIdentity assigns a fresh random device_id (and refreshes the
+// default DollarOS device_name, while preserving any custom user-chosen name)
+// and persists the config when backed by a file path.
+func (c *Config) ResetDeviceIdentity() (string, string, error) {
+	newID, err := generateDeviceID()
+	if err != nil {
+		return "", "", err
+	}
+	var newName, path string
+	c.mu.Lock()
+	c.DeviceID = newID
+	if c.DeviceName == "" || c.DeviceName == defaultDeviceNamePrefix || strings.HasPrefix(c.DeviceName, defaultDeviceNamePrefix+"-") {
+		c.DeviceName = defaultDeviceNameForID(newID)
+	}
+	newName = c.DeviceName
+	path = c.path
+	c.mu.Unlock()
+	if path != "" {
+		if err := c.Save(); err != nil {
+			return "", "", err
+		}
+	}
+	return newID, newName, nil
+}
+
 // ensureDefaults fills in any missing generated fields and reports whether the
 // config was modified (and therefore needs persisting).
 func (c *Config) ensureDefaults() (bool, error) {
 	changed := false
-	if c.DeviceName == "" {
-		c.DeviceName = defaultDeviceName
+	if c.DeviceID == "" {
+		id, err := generateDeviceID()
+		if err != nil {
+			return changed, err
+		}
+		c.DeviceID = id
 		changed = true
 	}
-	if c.DeviceID == "" {
-		c.DeviceID = fmt.Sprintf("%x", md5.Sum([]byte(c.DeviceName)))
+	if c.DeviceName == "" {
+		c.DeviceName = defaultDeviceNameForID(c.DeviceID)
 		changed = true
 	}
 	c.initAndroidDevice(&changed)

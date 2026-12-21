@@ -344,6 +344,15 @@ func (t *TcpBind) SetOnActiveDrop(fn func(endpoint string, err error)) {
 	}
 }
 
+// HasActiveDrop reports whether an active (non-retired, non-closed) TCP
+// transport connection on this bind has already dropped since Open.
+func (t *TcpBind) HasActiveDrop() bool {
+	t.dropMu.Lock()
+	dropped := t.activeDropCount > 0
+	t.dropMu.Unlock()
+	return dropped
+}
+
 func (t *TcpBind) notifyActiveDrop(epStr string, readErr error) {
 	if t.closedAtomic.Load() || t.noReconnect.Load() {
 		return

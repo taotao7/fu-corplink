@@ -168,5 +168,6 @@ func (m *Manager) Logout(ctx context.Context) error {
 		cfg.Code = ""
 	})
 	_ = m.conf.Save()
+	m.migrateLegacyDeviceID("logout")
 	return err
 }

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"math/rand/v2"
 	"net"
 	"strings"
 	"time"
@@ -349,8 +350,7 @@ func (m *Manager) buildTunnelForNode(ctx context.Context, nodeID int, otp string
 
 func (m *Manager) classifyHandshakeErr(err error, otp string) error {
 	if corplink.IsLoggedOut(err) {
-		m.setState(StateLoggedOut, err.Error())
-		m.clearServerCache()
+		m.handleLoggedOut(err.Error())
 		return err
 	}
 	if otp == "" && !m.client.HasOTPSecret() && looksLikeOTPError(err) {
@@ -449,6 +449,9 @@ func (m *Manager) buildLiveTunnel(ctx context.Context) (*corplink.NetstackDevice
 		err = probeTunnel(pctx, device, tunnelProbeAddr(wgConf), recentAddrs, strict)
 		device.SetOnTransportDrop(nil)
 		cancel()
+		if err == nil && device.TransportDropped() {
+			err = errors.New("transport dropped during probe")
+		}
 		if err == nil {
 			return device, wgConf, node, nil
 		}
@@ -666,13 +669,25 @@ func (m *Manager) runReporter(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
+			// Skip reporting while a tunnel rotation is in flight (avoids
+			// sending the retiring session's pubkey while the new session is
+			// handshaking) or when the current tunnel was already reported
+			// recently on creation/refresh.
+			if !m.refreshMu.TryLock() {
+				continue
+			}
 			m.mu.Lock()
 			addr := m.curAddress
 			pubKey := m.curPubKey
+			tunnelAge := time.Since(m.tunnelSince)
+			connected := m.state == StateConnected && !m.tunnelSince.IsZero()
 			m.mu.Unlock()
-			if err := m.client.ReportDeviceWithKey(ctx, pubKey, addr, mode, false); err != nil {
-				log.Printf("wireguard report failed: %v", err)
+			if connected && tunnelAge >= 45*time.Second {
+				if err := m.client.ReportDeviceWithKey(ctx, pubKey, addr, mode, false); err != nil {
+					log.Printf("wireguard report failed: %v", err)
+				}
 			}
+			m.refreshMu.Unlock()
 		}
 	}
 }
@@ -690,27 +705,28 @@ func (m *Manager) runReporter(ctx context.Context) {
 const (
 	tunnelRefreshAfter     = 38 * time.Second
 	tunnelRefreshMaxAge    = 50 * time.Second
-	tunnelRefreshDeferStep = 2 * time.Second
+	tunnelRefreshDeferStep = 1 * time.Second
 	activeDownloadRxWindow = 2 * time.Second
 
-	// rapidTransportDropInterval bounds how close two consecutive active EOF
-	// drops must be to count as a rapid ping-pong storm (e.g. two fast-refresh
-	// clients kicking each other every 2-5s). Measuring inter-drop spacing
-	// rather than tunnel age avoids phase-locking a long backoff onto an
-	// external client's periodic cadence (e.g. 21s).
-	rapidTransportDropInterval = 8 * time.Second
-	prematureDropWarnAge       = 30 * time.Second
-	prematureDropWarnCount     = 3
-	transportDropMaxBackoff    = 8 * time.Second
-	transportDropBuildRetry    = 3 * time.Second
-	transportDropMaxRetries    = 2
+	// rapidTransportDropAge is the tunnel survival threshold below which an
+	// active TCP EOF counts as a rapid collision/flapping drop. Measuring the
+	// tunnel's own lifetime (instead of wall-clock inter-drop spacing, which
+	// includes our own backoff and build/probe time and would self-reset the
+	// streak) ensures sustained ping-pong storms escalate backoff while an
+	// external ~20s+ periodic cadence still resets cleanly.
+	rapidTransportDropAge   = 12 * time.Second
+	prematureDropWarnAge    = 30 * time.Second
+	prematureDropWarnCount  = 3
+	transportDropMaxBackoff = 20 * time.Second
+	transportDropBuildRetry = 3 * time.Second
+	transportDropMaxRetries = 2
 )
 
-// transportDropBackoff returns the delay before refreshing after streak
-// consecutive rapid active TCP transport drops (spaced < rapidTransportDropInterval
-// apart). The first rapid drop still refreshes immediately (subject only to
-// minKickRefreshInterval); repeated rapid drops back off so two fast-refresh
-// clients sharing an account/device_id cannot thrash /vpn/conn.
+// transportDropBackoff returns the base delay before refreshing after streak
+// consecutive active TCP transport drops where the tunnel survived less than
+// rapidTransportDropAge. The first rapid drop still refreshes immediately
+// (subject only to minKickRefreshInterval); repeated rapid drops escalate so
+// colliding clients cannot ping-pong /vpn/conn indefinitely.
 func transportDropBackoff(streak int) time.Duration {
 	switch {
 	case streak <= 1:
@@ -719,9 +735,21 @@ func transportDropBackoff(streak int) time.Duration {
 		return 3 * time.Second
 	case streak == 3:
 		return 6 * time.Second
+	case streak == 4:
+		return 12 * time.Second
 	default:
 		return transportDropMaxBackoff
 	}
+}
+
+// defaultDropJitter returns a uniform random offset in [0, d/4] to break
+// lockstep synchronization when two clients back off after colliding.
+func defaultDropJitter(d time.Duration) time.Duration {
+	maxJitter := d / 4
+	if maxJitter <= 0 {
+		return 0
+	}
+	return time.Duration(rand.Int64N(int64(maxJitter) + 1))
 }
 
 func (m *Manager) watchPrimaryTransportDrop(dev *corplink.NetstackDevice) {
@@ -794,10 +822,26 @@ func (m *Manager) shouldDeferPeriodicRefresh(now time.Time) bool {
 		return false
 	}
 	appRxAt := m.appRxAt
-	if rx, _ := m.device.Transfer(); rx > m.lastRx {
+	rx, tx := m.device.Transfer()
+	if rx > m.lastRx {
 		appRxAt = now
 	}
-	return shouldDeferProactiveRefresh(m.device.ActiveConns(), m.tunnelSince, appRxAt, now)
+	activityAt := appRxAt
+	// If the tunnel has already proven live (appRxAt is non-zero), also treat
+	// recent outbound writes or fresh dials (e.g. an HTTPS TLS handshake
+	// waiting for ServerHello) as active in-flight traffic so proactive rotation
+	// waits for an idle gap instead of severing the handshake mid-flight.
+	if !appRxAt.IsZero() {
+		if tx > m.lastTx {
+			activityAt = now
+		} else if m.appTxAt.After(activityAt) {
+			activityAt = m.appTxAt
+		}
+		if dialAt := m.device.LastDialActivity(); dialAt.After(activityAt) {
+			activityAt = dialAt
+		}
+	}
+	return shouldDeferProactiveRefresh(m.device.ActiveConns(), m.tunnelSince, activityAt, now)
 }
 
 // runRefresher proactively rotates the tunnel before the gateway's integrity
@@ -808,15 +852,18 @@ func (m *Manager) shouldDeferPeriodicRefresh(now time.Time) bool {
 // t=36s finish cleanly. Besides the periodic timer it also reacts immediately
 // to kicks from the proxy (never deferred).
 type refresherHooks struct {
-	refresh           func(ctx context.Context, kicked bool) (refreshed bool, retryAfter time.Duration, err error)
-	isCurrent         func(dev *corplink.NetstackDevice) bool
-	tunnelAge         func() time.Duration
-	shouldDefer       func(now time.Time) bool
-	refreshAfter      time.Duration
-	deferStep         time.Duration
-	rapidDropInterval time.Duration
-	dropBuildRetry    time.Duration
-	dropBackoff       func(streak int) time.Duration
+	refresh        func(ctx context.Context, kicked bool) (refreshed bool, retryAfter time.Duration, err error)
+	isCurrent      func(dev *corplink.NetstackDevice) bool
+	tunnelAge      func() time.Duration
+	shouldDefer    func(now time.Time) bool
+	refreshAfter   time.Duration
+	deferStep      time.Duration
+	rapidDropAge   time.Duration
+	dropBuildRetry time.Duration
+	dropBackoff    func(streak int) time.Duration
+	jitter         func(d time.Duration) time.Duration
+	isLoggedOut    func(err error) bool
+	onLoggedOut    func(err error)
 }
 
 func (m *Manager) runRefresher(ctx context.Context, dropCh <-chan *corplink.NetstackDevice) {
@@ -829,15 +876,20 @@ func (m *Manager) runRefresher(ctx context.Context, dropCh <-chan *corplink.Nets
 	}
 
 	runRefresherLoop(ctx, kick, dropCh, refresherHooks{
-		refresh:           m.refreshTunnelWithStatus,
-		isCurrent:         m.isCurrentDevice,
-		tunnelAge:         m.currentTunnelAge,
-		shouldDefer:       m.shouldDeferPeriodicRefresh,
-		refreshAfter:      tunnelRefreshAfter,
-		deferStep:         tunnelRefreshDeferStep,
-		rapidDropInterval: rapidTransportDropInterval,
-		dropBuildRetry:    transportDropBuildRetry,
-		dropBackoff:       transportDropBackoff,
+		refresh:        m.refreshTunnelWithStatus,
+		isCurrent:      m.isCurrentDevice,
+		tunnelAge:      m.currentTunnelAge,
+		shouldDefer:    m.shouldDeferPeriodicRefresh,
+		refreshAfter:   tunnelRefreshAfter,
+		deferStep:      tunnelRefreshDeferStep,
+		rapidDropAge:   rapidTransportDropAge,
+		dropBuildRetry: transportDropBuildRetry,
+		dropBackoff:    transportDropBackoff,
+		jitter:         defaultDropJitter,
+		isLoggedOut:    corplink.IsLoggedOut,
+		onLoggedOut: func(err error) {
+			m.handleLoggedOut(err.Error())
+		},
 	})
 }
 
@@ -854,7 +906,7 @@ func runRefresherLoop(
 		pendingTimer        *time.Timer
 		pendingC            <-chan time.Time
 		pendingDev          *corplink.NetstackDevice
-		lastDropAt          time.Time
+		pendingIsBackoff    bool
 		rapidDropStreak     int
 		prematureDropStreak int
 		dropBuildRetries    int
@@ -867,43 +919,60 @@ func runRefresherLoop(
 		}
 		pendingC = nil
 		pendingDev = nil
+		pendingIsBackoff = false
 	}
 	defer clearPending()
 
-	schedulePending := func(dev *corplink.NetstackDevice, d time.Duration) {
+	schedulePending := func(dev *corplink.NetstackDevice, d time.Duration, isBackoff bool) {
 		clearPending()
 		if d <= 0 {
 			d = time.Millisecond
 		}
 		pendingDev = dev
+		pendingIsBackoff = isBackoff
 		pendingTimer = time.NewTimer(d)
 		pendingC = pendingTimer.C
 	}
 
-	attemptDropRefresh := func(dev *corplink.NetstackDevice) {
+	handleFatalLoggedOut := func(err error) bool {
+		if err == nil || h.isLoggedOut == nil || !h.isLoggedOut(err) {
+			return false
+		}
+		clearPending()
+		if h.onLoggedOut != nil {
+			h.onLoggedOut(err)
+		}
+		return true
+	}
+
+	attemptDropRefresh := func(dev *corplink.NetstackDevice) bool {
 		if !h.isCurrent(dev) {
 			dropBuildRetries = 0
-			return
+			return false
 		}
 		refreshed, retryAfter, err := h.refresh(ctx, true)
 		if refreshed {
 			dropBuildRetries = 0
 			ticker.Reset(h.refreshAfter)
-			return
+			return false
 		}
 		if err == nil && retryAfter > 0 {
 			if h.isCurrent(dev) {
-				schedulePending(dev, retryAfter)
+				schedulePending(dev, retryAfter, false)
 			}
-			return
+			return false
 		}
 		if err != nil {
 			log.Printf("transport-drop tunnel refresh failed: %v", err)
+			if handleFatalLoggedOut(err) {
+				return true
+			}
 			if dropBuildRetries < transportDropMaxRetries && h.isCurrent(dev) {
 				dropBuildRetries++
-				schedulePending(dev, h.dropBuildRetry)
+				schedulePending(dev, h.dropBuildRetry, false)
 			}
 		}
+		return false
 	}
 
 	for {
@@ -915,7 +984,6 @@ func runRefresherLoop(
 				continue
 			}
 			clearPending()
-			now := time.Now()
 			age := h.tunnelAge()
 			if age < prematureDropWarnAge {
 				prematureDropStreak++
@@ -926,30 +994,46 @@ func runRefresherLoop(
 			} else {
 				prematureDropStreak = 0
 			}
-			if !lastDropAt.IsZero() && now.Sub(lastDropAt) < h.rapidDropInterval {
+			if age < h.rapidDropAge {
 				rapidDropStreak++
 			} else {
 				rapidDropStreak = 1
 			}
-			lastDropAt = now
 			dropBuildRetries = 0
 			if backoff := h.dropBackoff(rapidDropStreak); backoff > 0 {
-				log.Printf("warning: rapid transport drops (%d within %s); backing off %s to avoid reconnect storm",
-					rapidDropStreak, h.rapidDropInterval, backoff)
-				schedulePending(droppedDev, backoff)
+				if h.jitter != nil {
+					backoff += h.jitter(backoff)
+				}
+				log.Printf("warning: rapid transport drops (%d consecutive tunnels lived < %s, last age %s); backing off %s to avoid reconnect storm",
+					rapidDropStreak, h.rapidDropAge, age.Round(time.Second), backoff.Round(100*time.Millisecond))
+				schedulePending(droppedDev, backoff, true)
 				continue
 			}
-			attemptDropRefresh(droppedDev)
+			if attemptDropRefresh(droppedDev) {
+				return
+			}
 		case <-pendingC:
 			dev := pendingDev
 			pendingTimer = nil
 			pendingC = nil
 			pendingDev = nil
-			attemptDropRefresh(dev)
+			pendingIsBackoff = false
+			if attemptDropRefresh(dev) {
+				return
+			}
 		case <-kick:
+			// Do not let proxy dial timeouts punch through an active storm
+			// backoff for the same dropped device; pendingC will refresh as
+			// soon as the backoff window elapses.
+			if pendingIsBackoff && pendingDev != nil && h.isCurrent(pendingDev) {
+				continue
+			}
 			refreshed, _, err := h.refresh(ctx, true)
 			if err != nil {
 				log.Printf("kicked tunnel refresh failed: %v", err)
+				if handleFatalLoggedOut(err) {
+					return
+				}
 			} else if refreshed {
 				clearPending()
 				dropBuildRetries = 0
@@ -963,13 +1047,15 @@ func runRefresherLoop(
 			}
 			refreshed, _, err := h.refresh(ctx, false)
 			if err != nil {
-				// Non-fatal: the handshake watchdog remains the backstop if a
-				// refresh fails and the current tunnel later dies.
 				log.Printf("tunnel refresh failed: %v", err)
+				if handleFatalLoggedOut(err) {
+					return
+				}
 			} else if refreshed {
 				clearPending()
 				dropBuildRetries = 0
 				prematureDropStreak = 0
+				rapidDropStreak = 0
 			}
 			ticker.Reset(h.refreshAfter)
 		}
@@ -1021,6 +1107,13 @@ func (m *Manager) refreshTunnelWithStatus(ctx context.Context, kicked bool) (boo
 		return false, floor - sinceLast, nil
 	}
 
+	// Hold new primary dials briefly while the replacement tunnel is being
+	// built so requests arriving right as /vpn/conn tears down oldDevice's TCP
+	// transport land directly on the new tunnel instead of dying mid-TLS
+	// handshake. Cleared atomically by SetTunnel (or by defer on error).
+	endRefresh := proxy.BeginRefresh()
+	defer endRefresh()
+
 	// Defense-in-depth for protocol=1 (TcpBind): prevent oldDevice from
 	// auto-redialing on peer EOF while building/probing the replacement tunnel
 	// so it can never ping-pong and kick newDevice off the gateway. Existing
@@ -1031,13 +1124,27 @@ func (m *Manager) refreshTunnelWithStatus(ctx context.Context, kicked bool) (boo
 	defer cancel()
 	device, wgConf, node, err := m.buildLiveTunnel(bctx)
 	if err != nil {
-		oldDevice.SetReconnectAllowed(true)
+		if !corplink.IsLoggedOut(err) && !oldDevice.TransportDropped() {
+			oldDevice.SetReconnectAllowed(true)
+		}
 		return false, 0, err
 	}
 
 	// Report the new session with its own ephemeral public key so the node marks it active.
 	mode := routeModeReport(m.conf.RouteModeOrDefault())
 	_ = m.client.ReportDeviceWithKey(bctx, wgConf.PublicKey, wgConf.Address, mode, false)
+
+	// Guard against a transport EOF that landed in the narrow window between
+	// probeTunnel returning and activation: never swap an already-dead tunnel
+	// onto the live proxy (which would immediately fire a 0s-age drop).
+	if device.TransportDropped() {
+		device.Retire()
+		device.Close()
+		if !oldDevice.TransportDropped() {
+			oldDevice.SetReconnectAllowed(true)
+		}
+		return false, 0, errors.New("candidate tunnel transport dropped before activation")
+	}
 
 	m.mu.Lock()
 	// A manual disconnect/reconnect may have raced us; if so, abandon the new
@@ -1335,6 +1442,10 @@ func (m *Manager) reconnect() {
 	)
 	if err != nil {
 		log.Printf("wireguard reconnect failed: %v", err)
+		if corplink.IsLoggedOut(err) {
+			m.handleLoggedOut(err.Error())
+			return
+		}
 		m.setState(StateLoggedIn, "reconnect failed: "+err.Error())
 		m.teardownTunnels(context.Background(), false)
 	}

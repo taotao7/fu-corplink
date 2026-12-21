@@ -164,6 +164,15 @@ func (n *NetstackDevice) SetOnTransportDrop(fn func(endpoint string, err error))
 	}
 }
 
+// TransportDropped reports whether this TCP WireGuard transport has already
+// suffered an unexpected active drop (always false for UDP tunnels).
+func (n *NetstackDevice) TransportDropped() bool {
+	if n == nil || n.tcpBind == nil {
+		return false
+	}
+	return n.tcpBind.HasActiveDrop()
+}
+
 // AddAllowedIPs appends additional CIDR routes onto the live peer's AllowedIPs
 // (used after in-tunnel DNS resolves private vpn_additional_domains).
 func (n *NetstackDevice) AddAllowedIPs(cidrs []string) error {

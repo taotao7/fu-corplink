@@ -208,12 +208,47 @@ func New(conf *corplink.Config) (*Manager, error) {
 		bgCtx:       bgCtx,
 		bgCancel:    bgCancel,
 	}
+	if conf.HasLegacyDefaultDeviceID() {
+		if !client.HasSession() {
+			m.migrateLegacyDeviceID("startup without active session")
+		} else {
+			log.Printf("WARNING: config uses legacy shared device_id (%s); multiple fu-corplink instances will kick each other on the gateway — log out and log back in to auto-assign a unique device_id",
+				corplink.LegacyDefaultDeviceID)
+		}
+	}
 	if conf.Snapshot().Server != "" {
 		// a persisted session may already be logged in; the first servers/state
 		// call will downgrade to logged_out if the session is stale.
 		m.state = StateLoggedIn
 	}
 	return m, nil
+}
+
+// migrateLegacyDeviceID rotates away from the legacy deterministic device_id
+// md5("DollarOS") whenever there is no active session bound to it.
+func (m *Manager) migrateLegacyDeviceID(reason string) {
+	if !m.conf.HasLegacyDefaultDeviceID() {
+		return
+	}
+	newID, newName, err := m.conf.ResetDeviceIdentity()
+	if err != nil {
+		log.Printf("warning: failed to rotate legacy shared device_id (%s): %v", reason, err)
+		return
+	}
+	m.client.ClearCookies()
+	log.Printf("rotated legacy shared device_id (%s) to unique identity %s (%s)", reason, newID, newName)
+}
+
+// handleLoggedOut transitions the manager to StateLoggedOut, tears down any
+// live tunnels and background loops (without sending disconnect reports since
+// the server session is already invalid), clears cached servers and stale
+// cookies, and rotates away from the legacy shared device_id if present.
+func (m *Manager) handleLoggedOut(errMsg string) {
+	m.setState(StateLoggedOut, errMsg)
+	m.teardownTunnels(context.Background(), false)
+	m.clearServerCache()
+	m.client.ClearCookies()
+	m.migrateLegacyDeviceID("session invalidated")
 }
 
 // Client exposes the underlying protocol client (for login handlers).
@@ -272,7 +307,7 @@ func (m *Manager) Servers(ctx context.Context, probe bool) ([]Server, error) {
 	vpns, err := m.client.ListVPN(ctx)
 	if err != nil {
 		if corplink.IsLoggedOut(err) {
-			m.setState(StateLoggedOut, err.Error())
+			m.handleLoggedOut(err.Error())
 		}
 		return nil, err
 	}
@@ -339,8 +374,7 @@ func (m *Manager) ListServersForSub(ctx context.Context) []Server {
 	vpns, err := m.client.ListVPN(lctx)
 	if err != nil {
 		if corplink.IsLoggedOut(err) {
-			m.setState(StateLoggedOut, err.Error())
-			m.clearServerCache()
+			m.handleLoggedOut(err.Error())
 			return nil
 		}
 		return m.CachedServers()

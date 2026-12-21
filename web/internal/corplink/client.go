@@ -127,6 +127,43 @@ func (c *Client) seedDeviceCookies(server, deviceID, deviceName string) {
 	}
 }
 
+// SyncDeviceCookies writes the config's current device_id and device_name
+// cookies onto the configured company server host.
+func (c *Client) SyncDeviceCookies() {
+	snap := c.conf.Snapshot()
+	if snap.Server == "" {
+		return
+	}
+	c.seedDeviceCookies(snap.Server, snap.DeviceID, snap.DeviceName)
+}
+
+// HasSession reports whether the cookie jar holds any unexpired server-issued
+// session cookie (other than the locally seeded device_id/device_name cookies)
+// for the configured company server.
+func (c *Client) HasSession() bool {
+	server := c.conf.Snapshot().Server
+	if server == "" {
+		return false
+	}
+	u, err := url.Parse(server)
+	if err != nil || u.Hostname() == "" {
+		return false
+	}
+	for _, ck := range c.jar.Cookies(u) {
+		if ck.Name != "device_id" && ck.Name != "device_name" && ck.Value != "" {
+			return true
+		}
+	}
+	return false
+}
+
+// ClearCookies wipes all persisted cookies and re-seeds the current device_id
+// and device_name cookies for the configured company server.
+func (c *Client) ClearCookies() {
+	c.jar.clear()
+	c.SyncDeviceCookies()
+}
+
 func hostOf(rawURL string) (string, error) {
 	u, err := url.Parse(rawURL)
 	if err != nil {
@@ -873,7 +910,7 @@ func (c *Client) reportDeviceWithBase(ctx context.Context, baseOverride, pubKeyO
 // Logout signs out the current terminal (best-effort) and clears cookies.
 func (c *Client) Logout(ctx context.Context) error {
 	_, err := c.request(ctx, apiLogout, nil, nil)
-	c.jar.clear()
+	c.ClearCookies()
 	return err
 }
 

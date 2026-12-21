@@ -169,8 +169,12 @@ type MixedProxy struct {
 	// tunGen increments on every SetTunnel; tunSwapped is closed (and replaced)
 	// at the same time so stalled requests can block until a fresh tunnel is in
 	// place instead of burning retries on a generation that already failed.
-	tunGen     uint64
-	tunSwapped chan struct{}
+	// refreshDone is non-nil while a primary tunnel rotation is building a
+	// replacement session so new primary dials pause briefly for SetTunnel
+	// instead of dialing onto a retiring TCP transport about to receive EOF.
+	tunGen      uint64
+	tunSwapped  chan struct{}
+	refreshDone chan struct{}
 
 	// refreshKick is a capacity-1 signal to the tunnel refresher: a proxied
 	// request just proved the current tunnel dead (stall/dial timeout), so
@@ -321,11 +325,37 @@ func (p *MixedProxy) SetTunnel(dialer Dialer, resolver Resolver) {
 	p.dialer = dialer
 	p.resolver = resolver
 	p.tunGen++
+	if p.refreshDone != nil {
+		close(p.refreshDone)
+		p.refreshDone = nil
+	}
 	close(p.tunSwapped)
 	p.tunSwapped = make(chan struct{})
 	p.tunMu.Unlock()
 	if dialer == nil {
 		p.ClearDNSCache()
+	}
+}
+
+// BeginRefresh marks a primary-tunnel rotation as in progress. While active,
+// new primary dials wait for SetTunnel (or the returned end callback on error)
+// rather than dialing onto a retiring TCP transport whose gateway session is
+// about to be torn down by /vpn/conn.
+func (p *MixedProxy) BeginRefresh() func() {
+	p.tunMu.Lock()
+	ch := make(chan struct{})
+	if p.refreshDone != nil {
+		close(p.refreshDone)
+	}
+	p.refreshDone = ch
+	p.tunMu.Unlock()
+	return func() {
+		p.tunMu.Lock()
+		if p.refreshDone == ch {
+			close(ch)
+			p.refreshDone = nil
+		}
+		p.tunMu.Unlock()
 	}
 }
 
@@ -400,10 +430,10 @@ func (p *MixedProxy) tunnelAndRouter() (Dialer, Resolver, NodeRouter) {
 	return p.dialer, p.resolver, p.router
 }
 
-func (p *MixedProxy) tunnelAndRouterWithSwap() (Dialer, Resolver, NodeRouter, <-chan struct{}) {
+func (p *MixedProxy) tunnelAndRouterWithSwap() (Dialer, Resolver, NodeRouter, <-chan struct{}, <-chan struct{}) {
 	p.tunMu.RLock()
 	defer p.tunMu.RUnlock()
-	return p.dialer, p.resolver, p.router, p.tunSwapped
+	return p.dialer, p.resolver, p.router, p.tunSwapped, p.refreshDone
 }
 
 func (p *MixedProxy) currentRouter() NodeRouter {
@@ -667,14 +697,14 @@ func (p *MixedProxy) dialContextForNode(ctx context.Context, nodeID int, network
 func (p *MixedProxy) dialOnceForNode(ctx context.Context, nodeID int, network, host, port string) (net.Conn, bool, error) {
 	// Snapshot the active tunnel per attempt so a mid-request refresh swap is
 	// picked up by the next attempt.
-	dialer, resolver, router, swappedCh := p.tunnelAndRouterWithSwap()
+	dialer, resolver, router, swappedCh, refreshDone := p.tunnelAndRouterWithSwap()
 	primary := p.isPrimaryNode(nodeID, router)
 
 	// Hot path for primary tunnel (nodeID == 0 OR named node matching active
 	// primary nodeID): short attempt timeout, early abort on tunnel swap,
 	// shared nodeID=0 DNS cache, MarkDialActivity, RefreshKick, and recentDial.
 	if primary && dialer != nil {
-		conn, err := p.dialPrimaryAttempt(ctx, dialer, resolver, swappedCh, network, host, port)
+		conn, err := p.dialPrimaryAttempt(ctx, dialer, resolver, swappedCh, refreshDone, network, host, port)
 		return conn, true, err
 	}
 
@@ -712,20 +742,32 @@ func (p *MixedProxy) dialOnceForNode(ctx context.Context, nodeID int, network, h
 	if dialer == nil {
 		return nil, primary, errors.New("tunnel not connected")
 	}
-	conn, err := p.dialPrimaryAttempt(ctx, dialer, resolver, swappedCh, network, host, port)
+	conn, err := p.dialPrimaryAttempt(ctx, dialer, resolver, swappedCh, refreshDone, network, host, port)
 	return conn, true, err
 }
 
 // dialPrimaryAttempt executes one primary-tunnel dial attempt bounded by
-// proxyDialAttemptTimeout, aborting early with errTunnelSwapped if SetTunnel
-// installs a fresher tunnel while the attempt is still pending.
+// proxyDialAttemptTimeout, pausing if a primary rotation is in progress and
+// aborting early with errTunnelSwapped if SetTunnel installs a fresher tunnel
+// while the attempt is still pending.
 func (p *MixedProxy) dialPrimaryAttempt(
 	ctx context.Context,
 	dialer Dialer,
 	resolver Resolver,
 	swappedCh <-chan struct{},
+	refreshDone <-chan struct{},
 	network, host, port string,
 ) (net.Conn, error) {
+	if refreshDone != nil {
+		select {
+		case <-refreshDone:
+			return nil, errTunnelSwapped
+		case <-swappedCh:
+			return nil, errTunnelSwapped
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
 	if m, ok := dialer.(dialActivityMarker); ok {
 		m.MarkDialActivity()
 	}

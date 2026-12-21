@@ -432,6 +432,119 @@ func TestClientSignedListSelectAndConnectFlow(t *testing.T) {
 	}
 }
 
+func TestLoadConfigGeneratesUniqueRandomDeviceID(t *testing.T) {
+	dir := t.TempDir()
+	c1, err := LoadConfig(filepath.Join(dir, "c1.json"))
+	if err != nil {
+		t.Fatalf("LoadConfig c1: %v", err)
+	}
+	c2, err := LoadConfig(filepath.Join(dir, "c2.json"))
+	if err != nil {
+		t.Fatalf("LoadConfig c2: %v", err)
+	}
+	s1, s2 := c1.Snapshot(), c2.Snapshot()
+	if len(s1.DeviceID) != 32 || len(s2.DeviceID) != 32 {
+		t.Fatalf("expected 32-hex device_id, got %q and %q", s1.DeviceID, s2.DeviceID)
+	}
+	if _, err := hex.DecodeString(s1.DeviceID); err != nil {
+		t.Fatalf("device_id %q is not valid hex: %v", s1.DeviceID, err)
+	}
+	if s1.DeviceID == LegacyDefaultDeviceID || s2.DeviceID == LegacyDefaultDeviceID {
+		t.Fatalf("fresh config must not reuse LegacyDefaultDeviceID (%s)", LegacyDefaultDeviceID)
+	}
+	if s1.DeviceID == s2.DeviceID {
+		t.Fatalf("two fresh configs generated identical device_id %q", s1.DeviceID)
+	}
+	if !strings.HasPrefix(s1.DeviceName, defaultDeviceNamePrefix+"-") || s1.DeviceName == s2.DeviceName {
+		t.Fatalf("expected unique default device_name, got %q and %q", s1.DeviceName, s2.DeviceName)
+	}
+
+	// Reloading preserves the persisted identity.
+	c1Reload, err := LoadConfig(filepath.Join(dir, "c1.json"))
+	if err != nil {
+		t.Fatalf("reload c1: %v", err)
+	}
+	if got := c1Reload.Snapshot().DeviceID; got != s1.DeviceID {
+		t.Fatalf("reloaded device_id = %q, want %q", got, s1.DeviceID)
+	}
+}
+
+func TestResetDeviceIdentityPreservesCustomName(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.json")
+	conf, err := LoadConfig(path)
+	if err != nil {
+		t.Fatalf("LoadConfig: %v", err)
+	}
+	conf.Mutate(func(c *Config) {
+		c.DeviceID = LegacyDefaultDeviceID
+		c.DeviceName = "DollarOS"
+	})
+	if !conf.HasLegacyDefaultDeviceID() {
+		t.Fatalf("expected HasLegacyDefaultDeviceID=true")
+	}
+
+	id1, name1, err := conf.ResetDeviceIdentity()
+	if err != nil {
+		t.Fatalf("ResetDeviceIdentity #1: %v", err)
+	}
+	if id1 == LegacyDefaultDeviceID || len(id1) != 32 {
+		t.Fatalf("unexpected rotated id %q", id1)
+	}
+	if name1 != "DollarOS-"+id1[:8] {
+		t.Fatalf("expected refreshed default name, got %q", name1)
+	}
+
+	// Custom user-configured device_name must be preserved on rotation.
+	conf.Mutate(func(c *Config) {
+		c.DeviceName = "tao-macbook"
+	})
+	id2, name2, err := conf.ResetDeviceIdentity()
+	if err != nil {
+		t.Fatalf("ResetDeviceIdentity #2: %v", err)
+	}
+	if id2 == id1 {
+		t.Fatalf("expected fresh id on second reset, got %q", id2)
+	}
+	if name2 != "tao-macbook" {
+		t.Fatalf("custom device_name clobbered: got %q, want tao-macbook", name2)
+	}
+}
+
+func TestClientSessionDetectionAndClearCookies(t *testing.T) {
+	dir := t.TempDir()
+	conf, err := LoadConfig(filepath.Join(dir, "config.json"))
+	if err != nil {
+		t.Fatalf("LoadConfig: %v", err)
+	}
+	conf.Mutate(func(c *Config) {
+		c.Server = "https://corp.example.test"
+	})
+	client, err := NewClient(conf)
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	if client.HasSession() {
+		t.Fatalf("expected HasSession=false when only device cookies exist")
+	}
+
+	u, _ := url.Parse("https://corp.example.test")
+	client.jar.SetCookies(u, []*http.Cookie{{Name: "session", Value: "tok-123", Path: "/"}})
+	if !client.HasSession() {
+		t.Fatalf("expected HasSession=true after session cookie set")
+	}
+
+	client.ClearCookies()
+	if client.HasSession() {
+		t.Fatalf("expected HasSession=false after ClearCookies")
+	}
+	snap := conf.Snapshot()
+	gotID, ok := client.jar.get("corp.example.test", "device_id")
+	if !ok || gotID != snap.DeviceID {
+		t.Fatalf("device_id cookie missing after ClearCookies: got %q (ok=%v), want %q", gotID, ok, snap.DeviceID)
+	}
+}
+
 func equalStrs(a, b []string) bool {
 	if len(a) != len(b) {
 		return false
