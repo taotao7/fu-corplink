@@ -171,3 +171,68 @@ func TestDialGivesUpAfterOverallBudget(t *testing.T) {
 		t.Fatalf("expected multiple attempts within the budget, got %d", got)
 	}
 }
+
+// A primary dial hung on a dead tunnel must abort immediately when SetTunnel
+// swaps in a fresh tunnel (rather than waiting out proxyDialAttemptTimeout),
+// and must not kick another refresh for the newly-swapped tunnel.
+func TestDialAbortsImmediatelyOnTunnelSwap(t *testing.T) {
+	setDialTimeouts(t, 5*time.Second, 2*time.Second)
+
+	var deadCalls, liveCalls atomic.Int32
+	p := NewMixedProxy(hangDialer(&deadCalls), nil)
+	kickCh := p.RefreshKick()
+	p.markHostLive("10.0.0.1")
+
+	go func() {
+		time.Sleep(30 * time.Millisecond)
+		p.SetTunnel(pipeDialer(&liveCalls), nil)
+	}()
+
+	start := time.Now()
+	conn, err := p.dialContext(context.Background(), "tcp", "10.0.0.1", "80")
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("dial should succeed right after swap, got: %v", err)
+	}
+	conn.Close()
+	if elapsed > 500*time.Millisecond {
+		t.Fatalf("expected immediate abort on tunnel swap (~30ms), took %s", elapsed)
+	}
+	if liveCalls.Load() != 1 {
+		t.Fatalf("liveCalls = %d, want 1", liveCalls.Load())
+	}
+	select {
+	case <-kickCh:
+		t.Fatalf("aborted-by-swap retry must not fire RefreshKick")
+	default:
+	}
+}
+
+// Timed-out attempts kick a refresh for proven-live hosts, while perpetually
+// unreachable cold hosts never thrash tunnel rotation.
+func TestDialKicksRefreshOnlyForLiveHosts(t *testing.T) {
+	setDialTimeouts(t, 120*time.Millisecond, 30*time.Millisecond)
+
+	var calls atomic.Int32
+	p := NewMixedProxy(hangDialer(&calls), nil)
+	kickCh := p.RefreshKick()
+
+	if _, err := p.dialContext(context.Background(), "tcp", "dead-probe.invalid", "80"); err == nil {
+		t.Fatalf("expected cold unreachable host to fail")
+	}
+	select {
+	case <-kickCh:
+		t.Fatalf("cold unreachable host must not kick tunnel refresh")
+	default:
+	}
+
+	p.markHostLive("warm.internal")
+	if _, err := p.dialContext(context.Background(), "tcp", "warm.internal", "80"); err == nil {
+		t.Fatalf("expected warm host on hung dialer to fail")
+	}
+	select {
+	case <-kickCh:
+	default:
+		t.Fatalf("warm live host timeout must fire RefreshKick")
+	}
+}

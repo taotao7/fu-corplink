@@ -75,6 +75,16 @@ func setDevReconnectAllowed(dev nodeTunnelDev, allowed bool) {
 	}
 }
 
+type transportDropWatcher interface {
+	SetOnTransportDrop(fn func(endpoint string, err error))
+}
+
+func setDevTransportDrop(dev nodeTunnelDev, fn func(endpoint string, err error)) {
+	if w, ok := dev.(transportDropWatcher); ok {
+		w.SetOnTransportDrop(fn)
+	}
+}
+
 type nodeTunnelEntry struct {
 	nodeID     int
 	node       corplink.VPNInfo
@@ -468,9 +478,38 @@ func (m *Manager) runSecondaryBuild(nodeID int, flight *nodeTunnelFlight) {
 	close(flight.done)
 	m.nodePoolMu.Unlock()
 
+	m.watchSecondaryTransportDrop(nodeID, dev)
 	if old != nil {
+		setDevTransportDrop(old.dev, nil)
 		setDevReconnectAllowed(old.dev, false)
 		old.dev.Close()
+	}
+}
+
+func (m *Manager) watchSecondaryTransportDrop(nodeID int, dev nodeTunnelDev) {
+	setDevTransportDrop(dev, func(endpoint string, err error) {
+		m.evictDroppedSecondary(nodeID, dev, endpoint, err)
+	})
+}
+
+func (m *Manager) evictDroppedSecondary(nodeID int, dev nodeTunnelDev, endpoint string, err error) {
+	var evicted *nodeTunnelEntry
+	m.nodePoolMu.Lock()
+	if entry, ok := m.nodeTunnels[nodeID]; ok && entry.dev == dev {
+		evicted = entry
+		delete(m.nodeTunnels, nodeID)
+	}
+	m.nodePoolMu.Unlock()
+
+	if evicted != nil {
+		log.Printf("evicting secondary tunnel for node %d after transport drop (%s: %v)", nodeID, endpoint, err)
+		setDevTransportDrop(evicted.dev, nil)
+		setDevReconnectAllowed(evicted.dev, false)
+		if !m.spawnBG(func() {
+			evicted.dev.Close()
+		}) {
+			evicted.dev.Close()
+		}
 	}
 }
 
@@ -546,6 +585,7 @@ func (m *Manager) maybeEvictStaleSecondary(nodeID int, dev nodeTunnelDev, err er
 
 	if evicted != nil {
 		log.Printf("evicting stale secondary tunnel for node %d after dial error: %v", nodeID, err)
+		setDevTransportDrop(evicted.dev, nil)
 		setDevReconnectAllowed(evicted.dev, false)
 		drainAfter, drainMax := secondaryDrainAfter, secondaryDrainMax
 		if !m.spawnBG(func() {
@@ -590,6 +630,7 @@ func (m *Manager) retireSecondaryForPrimary(nodeID int) {
 	if retired == nil {
 		return
 	}
+	setDevTransportDrop(retired.dev, nil)
 	setDevReconnectAllowed(retired.dev, false)
 	if retired.dev.ActiveConns() == 0 {
 		retired.dev.Close()
@@ -767,9 +808,11 @@ func (m *Manager) refreshSecondaryNode(ctx context.Context, nodeID int) {
 	entry.createdAt = time.Now()
 	m.nodePoolMu.Unlock()
 
+	m.watchSecondaryTransportDrop(nodeID, newDev)
 	log.Printf("secondary tunnel refreshed for node %d (%s)", nodeID, newAddr)
 	if oldDev != nil {
 		// Same-node rotation: drain and close WITHOUT sending disconnect=true.
+		setDevTransportDrop(oldDev, nil)
 		setDevReconnectAllowed(oldDev, false)
 		drainAfter, drainMax := secondaryDrainAfter, secondaryDrainMax
 		if !m.spawnBG(func() {
@@ -796,6 +839,7 @@ func (m *Manager) closeSecondaryTunnels(ctx context.Context, reportDisconnect bo
 	}
 	mode := routeModeReport(m.conf.RouteModeOrDefault())
 	for _, e := range entries {
+		setDevTransportDrop(e.dev, nil)
 		setDevReconnectAllowed(e.dev, false)
 		if reportDisconnect && e.address != "" {
 			rctx, cancel := context.WithTimeout(ctx, 2*time.Second)

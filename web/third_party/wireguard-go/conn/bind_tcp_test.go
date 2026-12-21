@@ -314,3 +314,126 @@ func TestTcpBindTransportDeadOnRetiredEOF(t *testing.T) {
 		t.Fatalf("TransportDeadCh should be closed immediately when retiring with no live socket")
 	}
 }
+
+func TestTcpBindOnActiveDropFiresOnActiveEOFAndNotOnRetiredOrClose(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer ln.Close()
+
+	accepted := make(chan net.Conn, 4)
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			accepted <- c
+		}
+	}()
+
+	bind := NewTCPBind().(*TcpBind)
+	if _, _, err := bind.Open(0); err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer bind.Close()
+
+	type dropEvent struct {
+		ep  string
+		err error
+	}
+	drops := make(chan dropEvent, 4)
+	bind.SetOnActiveDrop(func(ep string, err error) {
+		drops <- dropEvent{ep: ep, err: err}
+	})
+
+	ep, err := bind.ParseEndpoint(ln.Addr().String())
+	if err != nil {
+		t.Fatalf("ParseEndpoint: %v", err)
+	}
+
+	// 1. Active socket EOF fires onActiveDrop with endpoint and io.EOF.
+	if err := bind.Send([][]byte{[]byte("pkt-1")}, ep); err != nil {
+		t.Fatalf("Send #1: %v", err)
+	}
+	c1 := <-accepted
+	// Drain the framed packet before closing so the kernel sends a clean FIN
+	// (io.EOF) rather than RST (connection reset by peer) for unread data.
+	var hdr [4]byte
+	if _, err := io.ReadFull(c1, hdr[:]); err != nil {
+		t.Fatalf("read frame header: %v", err)
+	}
+	payload := make([]byte, (&reqLen{hdr[0], hdr[1], hdr[2], hdr[3]}).Len())
+	if _, err := io.ReadFull(c1, payload); err != nil {
+		t.Fatalf("read frame payload: %v", err)
+	}
+	_ = c1.Close()
+
+	select {
+	case ev := <-drops:
+		if ev.ep != ep.DstToString() {
+			t.Fatalf("drop endpoint = %q, want %q", ev.ep, ep.DstToString())
+		}
+		if ev.err != io.EOF {
+			t.Fatalf("drop err = %v, want io.EOF", ev.err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("onActiveDrop did not fire after active peer EOF")
+	}
+
+	// 2. Late registration after an active drop still surfaces the drop once.
+	lateDrops := make(chan dropEvent, 2)
+	bind.SetOnActiveDrop(func(ep string, err error) {
+		lateDrops <- dropEvent{ep: ep, err: err}
+	})
+	select {
+	case ev := <-lateDrops:
+		if ev.ep != ep.DstToString() {
+			t.Fatalf("late drop endpoint = %q, want %q", ev.ep, ep.DstToString())
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("late SetOnActiveDrop did not surface prior active drop")
+	}
+
+	// 3. Retired socket EOF must NOT fire onActiveDrop.
+	if err := bind.Send([][]byte{[]byte("pkt-2")}, ep); err != nil {
+		t.Fatalf("Send #2: %v", err)
+	}
+	c2 := <-accepted
+	bind.SetReconnectAllowed(false)
+	_ = c2.Close()
+
+	select {
+	case <-bind.TransportDeadCh():
+	case <-time.After(2 * time.Second):
+		t.Fatalf("TransportDeadCh did not close after retired EOF")
+	}
+	select {
+	case ev := <-lateDrops:
+		t.Fatalf("retired socket EOF must not fire onActiveDrop, got %+v", ev)
+	case <-time.After(80 * time.Millisecond):
+	}
+
+	// 4. Orderly Close() on an active bind must NOT fire onActiveDrop.
+	bind2 := NewTCPBind().(*TcpBind)
+	if _, _, err := bind2.Open(0); err != nil {
+		t.Fatalf("Open bind2: %v", err)
+	}
+	closeDrops := make(chan dropEvent, 2)
+	bind2.SetOnActiveDrop(func(ep string, err error) {
+		closeDrops <- dropEvent{ep: ep, err: err}
+	})
+	if err := bind2.Send([][]byte{[]byte("pkt-3")}, ep); err != nil {
+		t.Fatalf("Send bind2: %v", err)
+	}
+	c3 := <-accepted
+	defer c3.Close()
+	_ = bind2.Close()
+
+	select {
+	case ev := <-closeDrops:
+		t.Fatalf("Close() must not fire onActiveDrop, got %+v", ev)
+	case <-time.After(80 * time.Millisecond):
+	}
+}

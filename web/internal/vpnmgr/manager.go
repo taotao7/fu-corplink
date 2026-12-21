@@ -181,7 +181,8 @@ type Manager struct {
 	bgStopped bool
 	bgWG      sync.WaitGroup
 
-	cancelLoops context.CancelFunc
+	cancelLoops     context.CancelFunc
+	transportDropCh chan *corplink.NetstackDevice
 
 	// test hooks (nil in production)
 	buildSecondaryFn  func(ctx context.Context, nodeID int) (nodeTunnelDev, corplink.VPNInfo, string, error)

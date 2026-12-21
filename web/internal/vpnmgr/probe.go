@@ -8,8 +8,10 @@ import (
 )
 
 // probeEachTimeout caps a single destination probe so one black-holed route
-// can't consume the whole probe window before the others are tried.
-const probeEachTimeout = 2 * time.Second
+// can't consume the whole probe window before the others are tried. Kept high
+// enough for ~200ms-RTT gateways to complete TCP connect + WireGuard handshake
+// + in-tunnel SYN-ACK without flaking on minor jitter.
+const probeEachTimeout = 3500 * time.Millisecond
 
 // tunnelProber is the slice of NetstackDevice the probe logic needs; it opens a
 // short TCP connection through the tunnel to addr and reports whether the peer

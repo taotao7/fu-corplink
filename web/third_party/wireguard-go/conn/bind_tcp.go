@@ -75,6 +75,12 @@ type TcpBind struct {
 	deadMu        sync.Mutex
 	deadCh        chan struct{}
 	transportDead atomic.Bool
+
+	dropMu           sync.Mutex
+	onActiveDrop     func(endpoint string, err error)
+	activeDropCount  uint64
+	lastDropEndpoint string
+	lastDropErr      error
 }
 
 type tcpConnState struct {
@@ -149,19 +155,25 @@ func (t *TcpBind) handleConn(state *tcpConnState, endpoint Endpoint) {
 		defer func() {
 			t.deleteConn(endpoint, state)
 			_ = conn.Close()
-			if t.noReconnect.Load() && !t.hasLiveConn() {
+			retired := t.noReconnect.Load()
+			if retired && !t.hasLiveConn() {
 				t.markTransportDead()
 			}
-			// Don't log on an orderly shutdown of the whole bind; only surface
-			// mid-life drops of the peer connection, which are the interesting
-			// events when debugging a tunnel going dark.
+			// Don't log or notify on an orderly shutdown of the whole bind; only
+			// surface mid-life drops of the peer connection, which are the
+			// interesting events when debugging a tunnel going dark.
+			if t.closedAtomic.Load() {
+				return
+			}
 			select {
 			case <-t.closeChan:
 			default:
-				if t.noReconnect.Load() {
-					log.Printf("tcp-bind: retired transport conn to %s closed: %v", endpoint.DstToString(), readErr)
+				epStr := endpoint.DstToString()
+				if retired {
+					log.Printf("tcp-bind: retired transport conn to %s closed: %v", epStr, readErr)
 				} else {
-					log.Printf("tcp-bind: transport conn to %s closed: %v", endpoint.DstToString(), readErr)
+					log.Printf("tcp-bind: transport conn to %s closed: %v", epStr, readErr)
+					t.notifyActiveDrop(epStr, readErr)
 				}
 			}
 		}()
@@ -273,6 +285,12 @@ func (t *TcpBind) Open(port uint16) (fns []ReceiveFunc, actualPort uint16, err e
 	t.transportDead.Store(false)
 	t.deadMu.Unlock()
 
+	t.dropMu.Lock()
+	t.activeDropCount = 0
+	t.lastDropEndpoint = ""
+	t.lastDropErr = nil
+	t.dropMu.Unlock()
+
 	fn := t.makeReceive()
 	return []ReceiveFunc{fn}, port, nil
 }
@@ -309,6 +327,38 @@ func (t *TcpBind) TransportDeadCh() <-chan struct{} {
 	return ch
 }
 
+// SetOnActiveDrop registers a callback invoked whenever an active (non-retired,
+// non-closed) TCP transport connection exits handleConn (e.g. gateway EOF). If
+// an active drop already occurred before registration, fn is invoked once
+// asynchronously so callers cannot miss a drop in the brief window between
+// probing and activation. Passing nil clears the callback.
+func (t *TcpBind) SetOnActiveDrop(fn func(endpoint string, err error)) {
+	t.dropMu.Lock()
+	t.onActiveDrop = fn
+	alreadyDropped := t.activeDropCount > 0 && !t.closedAtomic.Load() && !t.noReconnect.Load()
+	ep := t.lastDropEndpoint
+	err := t.lastDropErr
+	t.dropMu.Unlock()
+	if fn != nil && alreadyDropped {
+		go fn(ep, err)
+	}
+}
+
+func (t *TcpBind) notifyActiveDrop(epStr string, readErr error) {
+	if t.closedAtomic.Load() || t.noReconnect.Load() {
+		return
+	}
+	t.dropMu.Lock()
+	t.activeDropCount++
+	t.lastDropEndpoint = epStr
+	t.lastDropErr = readErr
+	fn := t.onActiveDrop
+	t.dropMu.Unlock()
+	if fn != nil {
+		fn(epStr, readErr)
+	}
+}
+
 // SetReconnectAllowed controls whether getConn may dial a new TCP transport
 // connection when no live connection exists for an endpoint. Disabling
 // reconnect on a retiring tunnel prevents it from auto-redialing on peer EOF
@@ -339,6 +389,9 @@ func (t *TcpBind) StopReconnect() {
 
 func (t *TcpBind) Close() error {
 	t.closedAtomic.Store(true)
+	t.dropMu.Lock()
+	t.onActiveDrop = nil
+	t.dropMu.Unlock()
 	var err error
 	t.tcpConnMap.Range(func(endpoint string, v *tcpConnState) bool {
 		if e := v.conn.Close(); e != nil {

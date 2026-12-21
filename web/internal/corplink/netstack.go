@@ -155,6 +155,15 @@ func (n *NetstackDevice) TransportDeadCh() <-chan struct{} {
 	return n.tcpBind.TransportDeadCh()
 }
 
+// SetOnTransportDrop registers a callback invoked whenever an active TCP
+// WireGuard transport connection drops unexpectedly (e.g. gateway EOF). No-op
+// for UDP tunnels. Passing nil clears the callback.
+func (n *NetstackDevice) SetOnTransportDrop(fn func(endpoint string, err error)) {
+	if n != nil && n.tcpBind != nil {
+		n.tcpBind.SetOnActiveDrop(fn)
+	}
+}
+
 // AddAllowedIPs appends additional CIDR routes onto the live peer's AllowedIPs
 // (used after in-tunnel DNS resolves private vpn_additional_domains).
 func (n *NetstackDevice) AddAllowedIPs(cidrs []string) error {
@@ -423,6 +432,7 @@ func (n *NetstackDevice) Close() {
 		return
 	}
 	if n.tcpBind != nil {
+		n.tcpBind.SetOnActiveDrop(nil)
 		n.tcpBind.StopReconnect()
 	}
 	if n.dev != nil {

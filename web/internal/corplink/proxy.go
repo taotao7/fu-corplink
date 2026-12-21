@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -37,15 +38,26 @@ var (
 	// The per-attempt bound stays well under one rotation period: an attempt
 	// hung on a dead-window tunnel should fail (and kick the refresher) fast,
 	// not pin the request to that generation while fresh tunnels come and go.
-	proxyDialTimeout          = 60 * time.Second       // overall per-request budget
-	proxyDialAttemptTimeout   = 8 * time.Second        // per-attempt (DNS + connect) on hot primary tunnel
-	proxyRouterAttemptTimeout = 20 * time.Second       // per-attempt on routed/cold node tunnel
-	dialRetryDelay            = 500 * time.Millisecond // pause before retrying the same tunnel
+	proxyDialTimeout          = 60 * time.Second        // overall per-request budget
+	proxyDialAttemptTimeout   = 3500 * time.Millisecond // per-attempt (DNS + connect) on hot primary tunnel; < mihomo's 5s dial timeout
+	proxyRouterAttemptTimeout = 20 * time.Second        // per-attempt on routed/cold node tunnel
+	dialRetryDelay            = 300 * time.Millisecond  // pause before retrying the same tunnel
 
 	// recentDialTTL bounds how long a successfully-dialed destination is
 	// considered representative of live user demand for tunnel-probe purposes.
 	recentDialTTL = 10 * time.Minute
+
+	// liveHostTTL bounds how long a host that dialed successfully stays eligible
+	// to kick an immediate tunnel refresh on timeout (separate from recentDialTTL
+	// so returning to a page after a break still kicks fast while dead probes
+	// never thrash rotation).
+	liveHostTTL = 30 * time.Minute
 )
+
+// errTunnelSwapped indicates a primary dial attempt was canceled early because
+// SetTunnel installed a fresher tunnel generation; dialContextForNode retries
+// immediately on the new tunnel without kicking another refresh.
+var errTunnelSwapped = errors.New("tunnel swapped during dial")
 
 // recentDialCap bounds the tracked destination list; only the few most recent
 // are ever probed, so a small cap suffices.
@@ -230,6 +242,7 @@ func NewMixedProxy(dialer Dialer, auth *ProxyAuth) *MixedProxy {
 	return &MixedProxy{
 		dialer:     dialer,
 		resolver:   resolver,
+		tunGen:     1, // generation 0 is reserved as the "never kicked" sentinel for lastKickGen
 		tunSwapped: make(chan struct{}),
 		auth:       auth,
 		dnsCache:   make(map[dnsCacheKey]dnsCacheEntry),
@@ -283,7 +296,7 @@ func (p *MixedProxy) markHostLive(host string) {
 	p.liveHosts[host] = time.Now()
 	if len(p.liveHosts) > 256 { // bound the map; stale entries expire on read
 		for h, at := range p.liveHosts {
-			if time.Since(at) > recentDialTTL {
+			if time.Since(at) > liveHostTTL {
 				delete(p.liveHosts, h)
 			}
 		}
@@ -291,12 +304,12 @@ func (p *MixedProxy) markHostLive(host string) {
 	p.liveMu.Unlock()
 }
 
-// hostWasLive reports whether host dialed successfully within recentDialTTL.
+// hostWasLive reports whether host dialed successfully within liveHostTTL.
 func (p *MixedProxy) hostWasLive(host string) bool {
 	p.liveMu.Lock()
 	at, ok := p.liveHosts[host]
 	p.liveMu.Unlock()
-	return ok && time.Since(at) <= recentDialTTL
+	return ok && time.Since(at) <= liveHostTTL
 }
 
 // SetTunnel atomically swaps the dialer/resolver the proxy dials through, so a
@@ -385,6 +398,12 @@ func (p *MixedProxy) tunnelAndRouter() (Dialer, Resolver, NodeRouter) {
 	p.tunMu.RLock()
 	defer p.tunMu.RUnlock()
 	return p.dialer, p.resolver, p.router
+}
+
+func (p *MixedProxy) tunnelAndRouterWithSwap() (Dialer, Resolver, NodeRouter, <-chan struct{}) {
+	p.tunMu.RLock()
+	defer p.tunMu.RUnlock()
+	return p.dialer, p.resolver, p.router, p.tunSwapped
 }
 
 func (p *MixedProxy) currentRouter() NodeRouter {
@@ -620,6 +639,12 @@ func (p *MixedProxy) dialContextForNode(ctx context.Context, nodeID int, network
 		if !isRetryableDialError(err) {
 			return nil, err
 		}
+		// If the attempt was aborted solely because a fresh tunnel was just
+		// swapped in, retry immediately on the new generation without sleeping
+		// or kicking another rotation.
+		if errors.Is(err, errTunnelSwapped) {
+			continue
+		}
 		// A timed-out attempt against a host that recently dialed fine is the
 		// signature of a dead-window primary tunnel: tell the refresher to rotate
 		// now rather than letting this request burn its whole budget waiting for
@@ -642,19 +667,14 @@ func (p *MixedProxy) dialContextForNode(ctx context.Context, nodeID int, network
 func (p *MixedProxy) dialOnceForNode(ctx context.Context, nodeID int, network, host, port string) (net.Conn, bool, error) {
 	// Snapshot the active tunnel per attempt so a mid-request refresh swap is
 	// picked up by the next attempt.
-	dialer, resolver, router := p.tunnelAndRouter()
+	dialer, resolver, router, swappedCh := p.tunnelAndRouterWithSwap()
 	primary := p.isPrimaryNode(nodeID, router)
 
 	// Hot path for primary tunnel (nodeID == 0 OR named node matching active
-	// primary nodeID): 8s attempt timeout, shared nodeID=0 DNS cache,
-	// MarkDialActivity, RefreshKick, and recentDial recording.
+	// primary nodeID): short attempt timeout, early abort on tunnel swap,
+	// shared nodeID=0 DNS cache, MarkDialActivity, RefreshKick, and recentDial.
 	if primary && dialer != nil {
-		if m, ok := dialer.(dialActivityMarker); ok {
-			m.MarkDialActivity()
-		}
-		actx, cancel := context.WithTimeout(ctx, proxyDialAttemptTimeout)
-		defer cancel()
-		conn, err := p.dialWithPair(actx, 0, dialer, resolver, network, host, port)
+		conn, err := p.dialPrimaryAttempt(ctx, dialer, resolver, swappedCh, network, host, port)
 		return conn, true, err
 	}
 
@@ -692,13 +712,41 @@ func (p *MixedProxy) dialOnceForNode(ctx context.Context, nodeID int, network, h
 	if dialer == nil {
 		return nil, primary, errors.New("tunnel not connected")
 	}
+	conn, err := p.dialPrimaryAttempt(ctx, dialer, resolver, swappedCh, network, host, port)
+	return conn, true, err
+}
+
+// dialPrimaryAttempt executes one primary-tunnel dial attempt bounded by
+// proxyDialAttemptTimeout, aborting early with errTunnelSwapped if SetTunnel
+// installs a fresher tunnel while the attempt is still pending.
+func (p *MixedProxy) dialPrimaryAttempt(
+	ctx context.Context,
+	dialer Dialer,
+	resolver Resolver,
+	swappedCh <-chan struct{},
+	network, host, port string,
+) (net.Conn, error) {
 	if m, ok := dialer.(dialActivityMarker); ok {
 		m.MarkDialActivity()
 	}
 	actx, cancel := context.WithTimeout(ctx, proxyDialAttemptTimeout)
-	defer cancel()
+	var swapped atomic.Bool
+	stopWatch := make(chan struct{})
+	go func() {
+		select {
+		case <-swappedCh:
+			swapped.Store(true)
+			cancel()
+		case <-stopWatch:
+		}
+	}()
 	conn, err := p.dialWithPair(actx, 0, dialer, resolver, network, host, port)
-	return conn, true, err
+	close(stopWatch)
+	cancel()
+	if err != nil && swapped.Load() && ctx.Err() == nil {
+		return nil, errTunnelSwapped
+	}
+	return conn, err
 }
 
 func (p *MixedProxy) dialWithPair(ctx context.Context, nodeID int, dialer Dialer, resolver Resolver, network, host, port string) (net.Conn, error) {
@@ -767,7 +815,7 @@ func (p *MixedProxy) RecentDialAddrs(max int) []string {
 // dead/rotating tunnel (worth retrying on a fresh tunnel snapshot) rather than
 // a definitive answer from a live network (refused, unreachable, DNS NXDOMAIN).
 func isRetryableDialError(err error) bool {
-	if errors.Is(err, context.DeadlineExceeded) {
+	if errors.Is(err, errTunnelSwapped) || errors.Is(err, context.DeadlineExceeded) {
 		return true
 	}
 	var dnsErr *net.DNSError
